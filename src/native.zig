@@ -47,7 +47,7 @@ const WindowsMutex = struct {
 };
 
 const PthreadMutex = struct {
-    inner: pthread_api.pthread_mutex_t = if (is_ohos) pthread_api.zev_mutex_initializer else std.c.PTHREAD_MUTEX_INITIALIZER,
+    inner: pthread_api.pthread_mutex_t = if (is_ohos) pthread_api.wake_loop_mutex_initializer else std.c.PTHREAD_MUTEX_INITIALIZER,
 
     pub fn lock(self: *PthreadMutex) void {
         checkPthreadResult(pthread_api.pthread_mutex_lock(&self.inner), "mutex lock failed");
@@ -291,23 +291,17 @@ fn millisecondsTimespecLinux(milliseconds: u64) std.os.linux.timespec {
 }
 
 fn timespecMilliseconds(value: std.c.timespec) u64 {
-    if (value.sec < 0) @panic("clock returned a negative timestamp");
+    if (value.sec < 0 or value.nsec < 0) @panic("clock returned a negative timestamp");
     return @as(u64, @intCast(value.sec)) * 1_000 + @as(u64, @intCast(value.nsec)) / 1_000_000;
 }
 
 fn timespecMillisecondsLinux(value: std.os.linux.timespec) u64 {
-    if (value.sec < 0) @panic("clock returned a negative timestamp");
+    if (value.sec < 0 or value.nsec < 0) @panic("clock returned a negative timestamp");
     return @as(u64, @intCast(value.sec)) * 1_000 + @as(u64, @intCast(value.nsec)) / 1_000_000;
 }
 
 fn linuxError(err: std.os.linux.E) usize {
     return @bitCast(-@as(isize, @backingInt(err)));
-}
-
-fn linuxErrno(result: usize) ?std.os.linux.E {
-    const signed: isize = @bitCast(result);
-    if (signed >= 0) return null;
-    return @fromBackingInt(@intCast(-signed));
 }
 
 extern "c" fn clock_gettime(clock: c_int, now: *std.c.timespec) c_int;
@@ -324,15 +318,15 @@ fn unlockPthread(mutex: *std.c.pthread_mutex_t) void {
 
 fn futexWait(sequence: *std.atomic.Value(u32), expected: u32, timeout: ?*const std.os.linux.timespec) void {
     const result = std.os.linux.futex_4arg(sequence, .{ .cmd = .WAIT, .private = true }, expected, timeout);
-    if (linuxErrno(result)) |err| switch (err) {
-        .AGAIN, .INTR, .TIMEDOUT => {},
+    switch (std.os.linux.errno(result)) {
+        .SUCCESS, .AGAIN, .INTR, .TIMEDOUT => {},
         else => @panic("waiter futex wait failed"),
-    };
+    }
 }
 
 fn futexWake(sequence: *std.atomic.Value(u32), count: u32) void {
     const result = std.os.linux.futex_3arg(sequence, .{ .cmd = .WAKE, .private = true }, count);
-    if (linuxErrno(result) != null) @panic("waiter futex wake failed");
+    if (std.os.linux.errno(result) != .SUCCESS) @panic("waiter futex wake failed");
 }
 
 const windows = std.os.windows;

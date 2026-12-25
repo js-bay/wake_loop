@@ -59,13 +59,14 @@ pub fn build(b: *std.Build) void {
     const ohos_sysroot = b.option([]const u8, "ohos-sysroot", "OpenHarmony native sysroot directory for OHOS targets");
     const tsan = b.option(bool, "tsan", "Build tests and stress executable with ThreadSanitizer") orelse false;
     const is_ohos = target.result.abi == .ohos or target.result.abi == .ohoseabi;
+    const needs_libc = target.result.os.tag != .windows;
 
     // Standalone low-level sync/waiter/clock module (no Loop/Notifier/Timer).
     const wake_native = b.addModule("wake_native", .{
         .root_source_file = b.path("src/sync.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .link_libc = needs_libc,
         .sanitize_thread = if (tsan) true else null,
     });
     if (is_ohos) configureOhosMutex(b, wake_native, target, ohos_sysroot);
@@ -75,11 +76,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .link_libc = needs_libc,
         .sanitize_thread = if (tsan) true else null,
         .imports = &.{.{ .name = "wake_native", .module = wake_native }},
     });
-    if (is_ohos) configureOhosMutex(b, wake_loop, target, ohos_sysroot);
 
     const tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -111,17 +111,16 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/sync.zig"),
         .target = target,
         .optimize = .ReleaseFast,
-        .link_libc = true,
+        .link_libc = needs_libc,
     });
     if (is_ohos) configureOhosMutex(b, bench_native_mod, target, ohos_sysroot);
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = .ReleaseFast,
-        .link_libc = true,
+        .link_libc = needs_libc,
         .imports = &.{.{ .name = "wake_native", .module = bench_native_mod }},
     });
-    if (is_ohos) configureOhosMutex(b, bench_mod, target, ohos_sysroot);
     const bench_exe = b.addExecutable(.{
         .name = "wake_loop_bench",
         .root_module = b.createModule(.{
@@ -169,6 +168,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(rel_path),
                 .target = target,
                 .optimize = optimize,
+                .sanitize_thread = if (tsan) true else null,
                 .imports = &.{.{ .name = "wake_loop", .module = wake_loop }},
             }),
         });
@@ -177,6 +177,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(rel_path),
                 .target = target,
                 .optimize = optimize,
+                .sanitize_thread = if (tsan) true else null,
                 .imports = &.{.{ .name = "wake_loop", .module = wake_loop }},
             }),
         });

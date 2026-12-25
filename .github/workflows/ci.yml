@@ -21,6 +21,7 @@ jobs:
       - run: zig build check-docs
       - run: zig build test --summary all
       - run: zig build test -Doptimize=ReleaseSafe --summary all
+      - run: zig build test -Doptimize=ReleaseFast --summary all
       - run: zig build stress -Doptimize=ReleaseFast
 
   tsan:
@@ -41,8 +42,10 @@ jobs:
         target:
           - x86-linux-musl
           - arm-linux-musleabihf
+          - aarch64-linux-musl
           - x86-windows-gnu
           - x86_64-windows-gnu
+          - aarch64-windows-gnu
           - s390x-linux-musl
     steps:
       - uses: actions/checkout@v4

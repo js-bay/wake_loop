@@ -56,7 +56,7 @@ This package exposes two modules from `build.zig`:
 - Call `Notifier.open` / `Timer.open` only on a closed handle (debug builds assert `state == .closed`).
 - Stop and join all sending threads before calling `Notifier.close` or `Loop.destroy`.
 - Call `Loop.destroy` only while the loop is idle and never from inside a callback.
-- `Waiter.Generation` is a wrapping 32-bit opaque token on every platform; compare only for equality (`==` / `!=`).
+- `Generation` is a wrapping 32-bit opaque token on every platform; compare only for equality (`==` / `!=`).
 - `Loop.requestStop()` affects `run()` only and always wakes waiters; `dispatch()` does not abort on `.stopped`, so external host drivers cannot stall on queued ready work.
 - Under a custom clock (`setClock`), `run()` parks on external wakes rather than sleeping virtual delays as real wall time.
 - Clock semantics differ across operating systems: Darwin `CLOCK_MONOTONIC` and Windows `GetTickCount64` (10–16 ms resolution) advance during system sleep; Linux `CLOCK_MONOTONIC` pauses during suspend.

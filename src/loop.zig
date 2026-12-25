@@ -1,13 +1,16 @@
 //! Host-driven wake loop with coalescing cross-thread notifiers and one-shot timers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sync = @import("wake_native");
 
 const Waiter = sync.Waiter;
 const Generation = sync.Generation;
 const Mutex = sync.Mutex;
 
-// Track which loop the current thread is actively driving so same-thread notifications skip redundant waiter signals without touching cross-thread non-atomic state or 64-bit atomics.
+// Android API < 29 uses emulated TLS (`__emutls_get_address`), which can allocate on a thread's first access.
+// Disable the TLS wake-skip optimization on Android so `Notifier.notify()` remains allocation-free from external C threads.
+const use_tls_wake_skip = builtin.abi != .android;
 threadlocal var driving_loop: ?*Loop = null;
 
 pub const Notifier = struct {
@@ -125,7 +128,7 @@ pub const Timer = struct {
         self.heap_index = loop.timer_heap.items.len;
         loop.timer_heap.appendAssumeCapacity(self);
         loop.siftTimerUpLocked(self.heap_index);
-        if (prev_root_deadline == null or deadline_ms < prev_root_deadline.? or (self.heap_index == 0 and deadline_ms == prev_root_deadline.?)) {
+        if (prev_root_deadline == null or deadline_ms < prev_root_deadline.?) {
             loop.wakeForEvent();
         }
     }
@@ -233,7 +236,7 @@ pub const Loop = struct {
 
     /// Detaches all remaining handles without invoking callbacks and frees the loop. Finish all driving, waiting, waking, and notifying threads before calling `destroy`; do not call from a callback.
     pub fn destroy(self: *Loop) void {
-        std.debug.assert(driving_loop != self);
+        if (comptime use_tls_wake_skip) std.debug.assert(driving_loop != self);
         std.debug.assert(self.run_state.load(.acquire) == .idle);
         self.events_mutex.lock();
         std.debug.assert(!self.dispatching_events);
@@ -286,20 +289,30 @@ pub const Loop = struct {
 
     fn wakeForEvent(self: *Loop) void {
         // Only skip waking when the calling thread itself is actively inside a drive/dispatch session for this exact loop.
-        if (driving_loop == self) return;
+        if (comptime use_tls_wake_skip) {
+            if (driving_loop == self) return;
+        }
         self.wake();
     }
 
-    /// Marks the calling thread as driving this loop for an external wait loop (paired with `leaveDrive`). Returns `false` if another drive session is already active.
+    /// Marks the calling thread as driving this loop for an external wait loop (paired with `leaveDrive`). Returns `false` if another drive session or `dispatch()` is already active.
+    /// While active on targets with native TLS, same-thread `Notifier.notify()` and `Timer.startAt()` skip signaling the waiter; external drivers must check `nextWake()` before calling `waitForWake()`.
     pub fn enterDrive(self: *Loop) bool {
+        if (comptime use_tls_wake_skip) {
+            if (driving_loop == self) return false;
+        }
         if (self.run_state.cmpxchgStrong(.idle, .running, .seq_cst, .seq_cst) != null) return false;
-        driving_loop = self;
+        if (comptime use_tls_wake_skip) driving_loop = self;
         return true;
     }
 
-    /// Ends the drive session opened by `enterDrive`.
+    /// Ends the drive session opened by `enterDrive`. Must be called on the same thread that entered the session.
     pub fn leaveDrive(self: *Loop) void {
-        if (driving_loop == self) driving_loop = null;
+        std.debug.assert(self.run_state.load(.acquire) != .idle);
+        if (comptime use_tls_wake_skip) {
+            std.debug.assert(driving_loop == self);
+            driving_loop = null;
+        }
         self.run_state.store(.idle, .seq_cst);
     }
 
@@ -325,12 +338,14 @@ pub const Loop = struct {
         return self.waiter.waitUntilChange(seen, timeout_ms);
     }
 
-    /// Dispatches ready notifiers (before due timers) according to `options`. Reentrant calls return immediately so newly triggered work waits for a later turn.
+    /// Dispatches ready notifiers (before due timers) according to `options`. Call from a single driver thread only; reentrant calls return immediately so newly triggered work waits for a later turn.
     pub fn dispatch(self: *Loop, options: DispatchOptions) void {
         if (self.dispatching_events) return;
-        const prev_driving = driving_loop;
-        driving_loop = self;
-        defer driving_loop = prev_driving;
+        const prev_driving = if (comptime use_tls_wake_skip) driving_loop else null;
+        if (comptime use_tls_wake_skip) driving_loop = self;
+        defer if (comptime use_tls_wake_skip) {
+            driving_loop = prev_driving;
+        };
 
         self.dispatching_events = true;
         defer self.dispatching_events = false;
@@ -357,7 +372,11 @@ pub const Loop = struct {
     }
 
     /// Drives the loop until `requestStop()` is called or `options.deadline_ms` is reached. Under a custom clock, future deadlines park only for external wakes rather than sleeping virtual delays as wall time.
-    pub fn run(self: *Loop, options: RunOptions) error{AlreadyRunning}!void {
+    pub const RunError = error{ AlreadyRunning, InvalidBudget };
+
+    pub fn run(self: *Loop, options: RunOptions) RunError!void {
+        if (options.dispatch.max_callbacks == 0 or options.dispatch.max_ms == 0) return error.InvalidBudget;
+        if (self.dispatching_events) return error.AlreadyRunning;
         if (!self.enterDrive()) return error.AlreadyRunning;
         defer self.leaveDrive();
         while (!self.isStopRequested()) {
@@ -391,7 +410,7 @@ pub const Loop = struct {
 
     fn budgetAllows(self: *const Loop, remaining: *?usize, max_ms: ?u64, turn_started: u64) bool {
         if (remaining.*) |left| if (left == 0) return false;
-        if (max_ms) |limit| if (self.nowMs() -% turn_started >= limit) return false;
+        if (max_ms) |limit| if (self.nowMs() -| turn_started >= limit) return false;
         return true;
     }
 

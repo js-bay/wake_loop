@@ -13,6 +13,5 @@
         "examples",
         "src",
         "tools",
-        "platform-test",
     },
 }

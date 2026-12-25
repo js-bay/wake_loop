@@ -28,6 +28,7 @@ const loop_docs = [_]DocRow{
     .{ .name = "NextWake", .signature = "union(enum)", .summary = "Result of `nextWake()`: `.ready`, `.at: u64`, or `.idle`" },
     .{ .name = "DispatchOptions", .signature = "struct", .summary = "Optional callback count (`max_callbacks`) and time (`max_ms`) budgets" },
     .{ .name = "RunOptions", .signature = "struct", .summary = "Optional `deadline_ms` and `dispatch` budgets for blocking `run()`" },
+    .{ .name = "RunError", .signature = "error{AlreadyRunning, InvalidBudget}", .summary = "Errors returned by `Loop.run()`" },
     .{ .name = "create", .signature = "fn (allocator) error{OutOfMemory}!*Loop", .summary = "Allocates a new `Loop` instance" },
     .{ .name = "destroy", .signature = "fn (self: *Loop) void", .summary = "Detaches handles and frees the loop (must be idle, not inside a callback)" },
     .{ .name = "setClock", .signature = "fn (self: *Loop, ctx, now) void", .summary = "Installs or clears a custom monotonic clock" },
@@ -40,7 +41,44 @@ const loop_docs = [_]DocRow{
     .{ .name = "waitForWake", .signature = "fn (self: *Loop, seen: Generation, timeout_ms: ?u64) bool", .summary = "Waits for a wake generation change or timeout" },
     .{ .name = "dispatch", .signature = "fn (self: *Loop, options: DispatchOptions) void", .summary = "Dispatches ready notifiers (before due timers) within budgets" },
     .{ .name = "nextWake", .signature = "fn (self: *Loop) NextWake", .summary = "Returns `.ready`, `.at`, or `.idle`" },
-    .{ .name = "run", .signature = "fn (self: *Loop, options: RunOptions) error{AlreadyRunning}!void", .summary = "Blocks until `requestStop()` or `deadline_ms`" },
+    .{ .name = "run", .signature = "fn (self: *Loop, options: RunOptions) RunError!void", .summary = "Blocks until `requestStop()` or `deadline_ms`" },
+};
+
+const notifier_docs = [_]DocRow{
+    .{ .name = "open", .signature = "fn (self, loop, ctx, cb) void", .summary = "Registers a closed notifier on `loop`" },
+    .{ .name = "notify", .signature = "fn (self) bool", .summary = "Thread-safe coalescing wake signal while alive" },
+    .{ .name = "close", .signature = "fn (self) void", .summary = "Detaches after all senders have stopped" },
+};
+
+const timer_docs = [_]DocRow{
+    .{ .name = "Error", .signature = "error{Closed, OutOfMemory}", .summary = "Errors returned by `reserve`, `startAt`, `startAfter`" },
+    .{ .name = "open", .signature = "fn (self, loop, ctx, cb) void", .summary = "Registers a closed timer on `loop`" },
+    .{ .name = "reserve", .signature = "fn (self) Error!void", .summary = "Reserves heap capacity until `close`" },
+    .{ .name = "startAt", .signature = "fn (self, deadline_ms: u64) Error!void", .summary = "Schedules a one-shot callback at `deadline_ms`" },
+    .{ .name = "startAfter", .signature = "fn (self, delay_ms: u64) Error!void", .summary = "Schedules a one-shot callback `delay_ms` from `nowMs()`" },
+    .{ .name = "cancel", .signature = "fn (self) bool", .summary = "Removes a pending or ready schedule" },
+    .{ .name = "close", .signature = "fn (self) void", .summary = "Cancels and detaches the timer" },
+    .{ .name = "isActive", .signature = "fn (self) bool", .summary = "True while scheduled or ready" },
+    .{ .name = "deadlineMs", .signature = "fn (self) ?u64", .summary = "Active deadline or `null`" },
+};
+
+const waiter_docs = [_]DocRow{
+    .{ .name = "init", .signature = "Waiter", .summary = "Default-initialized waiter value" },
+    .{ .name = "deinit", .signature = "fn (self) void", .summary = "Releases native waiter resources" },
+    .{ .name = "generation", .signature = "fn (self) Generation", .summary = "Current wrapping 32-bit generation" },
+    .{ .name = "signal", .signature = "fn (self) void", .summary = "Wakes at least one waiting thread" },
+    .{ .name = "broadcast", .signature = "fn (self) void", .summary = "Wakes all waiting threads" },
+    .{ .name = "waitUntilChange", .signature = "fn (self, expected: Generation, timeout_ms: ?u64) bool", .summary = "Waits for generation change or timeout" },
+};
+
+const condition_docs = [_]DocRow{
+    .{ .name = "WaitResult", .signature = "enum { notified, timed_out }", .summary = "Return value of `waitTimeout`" },
+    .{ .name = "init", .signature = "Condition", .summary = "Default-initialized condition value" },
+    .{ .name = "deinit", .signature = "fn (self) void", .summary = "Releases native condition resources" },
+    .{ .name = "signal", .signature = "fn (self) void", .summary = "Wakes at least one waiting thread" },
+    .{ .name = "broadcast", .signature = "fn (self) void", .summary = "Wakes all waiting threads" },
+    .{ .name = "wait", .signature = "fn (self, mutex: *Mutex) void", .summary = "Unlocks, waits, and relocks `mutex`" },
+    .{ .name = "waitTimeout", .signature = "fn (self, mutex: *Mutex, timeout_ms: ?u64) WaitResult", .summary = "Timed wait that relocks `mutex` before returning" },
 };
 
 fn comptimeVerifyDecls(comptime T: type, comptime rows: []const DocRow) void {
@@ -75,8 +113,13 @@ fn comptimeVerifyDecls(comptime T: type, comptime rows: []const DocRow) void {
 }
 
 comptime {
+    @setEvalBranchQuota(10_000);
     comptimeVerifyDecls(wake_loop, &top_level_docs);
     comptimeVerifyDecls(wake_loop.Loop, &loop_docs);
+    comptimeVerifyDecls(wake_loop.Notifier, &notifier_docs);
+    comptimeVerifyDecls(wake_loop.Timer, &timer_docs);
+    comptimeVerifyDecls(wake_loop.Waiter, &waiter_docs);
+    comptimeVerifyDecls(wake_loop.Condition, &condition_docs);
 }
 
 fn renderTable(writer: anytype, rows: []const DocRow) !void {
@@ -161,5 +204,9 @@ pub fn main(init: std.process.Init) !void {
 
 test "docgen reflects public API tables" {
     try std.testing.expectEqual(@as(usize, 9), top_level_docs.len);
-    try std.testing.expectEqual(@as(usize, 16), loop_docs.len);
+    try std.testing.expectEqual(@as(usize, 17), loop_docs.len);
+    try std.testing.expectEqual(@as(usize, 3), notifier_docs.len);
+    try std.testing.expectEqual(@as(usize, 9), timer_docs.len);
+    try std.testing.expectEqual(@as(usize, 6), waiter_docs.len);
+    try std.testing.expectEqual(@as(usize, 7), condition_docs.len);
 }

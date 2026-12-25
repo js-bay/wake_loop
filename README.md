@@ -46,6 +46,7 @@ This package exposes two modules from `build.zig`:
 | `NextWake` | `union(enum)` | Result of `nextWake()`: `.ready`, `.at: u64`, or `.idle` |
 | `DispatchOptions` | `struct` | Optional callback count (`max_callbacks`) and time (`max_ms`) budgets |
 | `RunOptions` | `struct` | Optional `deadline_ms` and `dispatch` budgets for blocking `run()` |
+| `RunError` | `error{AlreadyRunning, InvalidBudget}` | Errors returned by `Loop.run()` |
 | `create` | `fn (allocator) error{OutOfMemory}!*Loop` | Allocates a new `Loop` instance |
 | `destroy` | `fn (self: *Loop) void` | Detaches handles and frees the loop (must be idle, not inside a callback) |
 | `setClock` | `fn (self: *Loop, ctx, now) void` | Installs or clears a custom monotonic clock |
@@ -58,7 +59,7 @@ This package exposes two modules from `build.zig`:
 | `waitForWake` | `fn (self: *Loop, seen: Generation, timeout_ms: ?u64) bool` | Waits for a wake generation change or timeout |
 | `dispatch` | `fn (self: *Loop, options: DispatchOptions) void` | Dispatches ready notifiers (before due timers) within budgets |
 | `nextWake` | `fn (self: *Loop) NextWake` | Returns `.ready`, `.at`, or `.idle` |
-| `run` | `fn (self: *Loop, options: RunOptions) error{AlreadyRunning}!void` | Blocks until `requestStop()` or `deadline_ms` |
+| `run` | `fn (self: *Loop, options: RunOptions) RunError!void` | Blocks until `requestStop()` or `deadline_ms` |
 
 
 ## Examples
@@ -298,7 +299,7 @@ test "example: sync_waiter" {
 - Call `Notifier.open` / `Timer.open` only on a closed handle (debug builds assert `state == .closed`).
 - Stop and join all sending threads before calling `Notifier.close` or `Loop.destroy`.
 - Call `Loop.destroy` only while the loop is idle and never from inside a callback.
-- `Waiter.Generation` is a wrapping 32-bit opaque token on every platform; compare only for equality (`==` / `!=`).
+- `Generation` is a wrapping 32-bit opaque token on every platform; compare only for equality (`==` / `!=`).
 - `Loop.requestStop()` affects `run()` only and always wakes waiters; `dispatch()` does not abort on `.stopped`, so external host drivers cannot stall on queued ready work.
 - Under a custom clock (`setClock`), `run()` parks on external wakes rather than sleeping virtual delays as real wall time.
 - Clock semantics differ across operating systems: Darwin `CLOCK_MONOTONIC` and Windows `GetTickCount64` (10–16 ms resolution) advance during system sleep; Linux `CLOCK_MONOTONIC` pauses during suspend.

@@ -174,6 +174,114 @@ test "timer deadlineMs, reservation accounting, and OOM rollback" {
     try std.testing.expectEqual(@as(usize, 0), loop.unscheduled_reserved_count);
 }
 
+test "timer startAt OOM preserves existing schedule" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    const loop = try wake_loop.Loop.create(failing.allocator());
+    defer loop.destroy();
+
+    const noop = struct {
+        fn fire(_: ?*anyopaque, _: *wake_loop.Timer) void {}
+    }.fire;
+
+    var t1: wake_loop.Timer = .{};
+    t1.open(loop, null, noop);
+    defer t1.close();
+    try t1.startAt(50);
+
+    // Fill the current heap capacity so the next startAt forces a reallocation.
+    const cap = loop.timer_heap.capacity;
+    const extra = try std.testing.allocator.alloc(wake_loop.Timer, cap);
+    defer std.testing.allocator.free(extra);
+    @memset(extra, .{});
+    for (extra) |*t| t.open(loop, null, noop);
+    defer for (extra) |*t| t.close();
+
+    var used: usize = 1;
+    var idx: usize = 0;
+    while (used < cap) : ({
+        used += 1;
+        idx += 1;
+    }) {
+        try extra[idx].startAt(60 + @as(u64, idx));
+    }
+
+    // Next startAt must fail with OutOfMemory without corrupting existing timers or unscheduled_reserved_count.
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, extra[idx].startAt(10));
+    try std.testing.expect(!extra[idx].isActive());
+    try std.testing.expectEqual(@as(?u64, 50), t1.deadlineMs());
+    try std.testing.expectEqual(wake_loop.Loop.NextWake{ .at = 50 }, loop.nextWake());
+}
+
+test "run rejects zero budgets and reentrant run inside dispatch callback" {
+    const loop = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop.destroy();
+
+    try std.testing.expectError(error.InvalidBudget, loop.run(.{ .dispatch = .{ .max_callbacks = 0 } }));
+    try std.testing.expectError(error.InvalidBudget, loop.run(.{ .dispatch = .{ .max_ms = 0 } }));
+
+    const State = struct {
+        loop: *wake_loop.Loop,
+        reentrant_err: ?anyerror = null,
+        fn onNotify(ctx: ?*anyopaque, _: *wake_loop.Notifier) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.loop.run(.{})) |_| {} else |err| self.reentrant_err = err;
+        }
+    };
+    var state: State = .{ .loop = loop };
+    var notifier: wake_loop.Notifier = .{};
+    notifier.open(loop, &state, State.onNotify);
+    defer notifier.close();
+
+    _ = notifier.notify();
+    loop.dispatch(.{});
+    try std.testing.expectEqual(@as(?anyerror, error.AlreadyRunning), state.reentrant_err);
+}
+
+test "condition broadcast wakes all waiting threads" {
+    const waiter_count = 3;
+    const Shared = struct {
+        mutex: wake_loop.Mutex = .{},
+        cond: wake_loop.Condition = .init,
+        ready: bool = false,
+        waiting: std.atomic.Value(usize) = .init(0),
+        woken: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{};
+    defer shared.mutex.deinit();
+    defer shared.cond.deinit();
+
+    var threads: [waiter_count]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |t| t.join();
+    for (&threads) |*slot| {
+        slot.* = try std.Thread.spawn(.{}, struct {
+            fn run(s: *Shared) void {
+                s.mutex.lock();
+                defer s.mutex.unlock();
+                _ = s.waiting.fetchAdd(1, .release);
+                while (!s.ready) s.cond.wait(&s.mutex);
+                _ = s.woken.fetchAdd(1, .release);
+            }
+        }.run, .{&shared});
+        spawned += 1;
+    }
+
+    var attempts: usize = 0;
+    while (shared.waiting.load(.acquire) < waiter_count) : (attempts += 1) {
+        if (attempts >= 2_000_000) return error.TimedOut;
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
+    shared.mutex.lock();
+    shared.ready = true;
+    shared.cond.broadcast();
+    shared.mutex.unlock();
+
+    for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
+    try std.testing.expectEqual(@as(usize, waiter_count), shared.woken.load(.acquire));
+}
+
 test "dispatch budget leaves remaining ready work queued and ignores stopped state" {
     const loop = try wake_loop.Loop.create(std.testing.allocator);
     defer loop.destroy();

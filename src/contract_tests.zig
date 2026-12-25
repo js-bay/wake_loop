@@ -20,24 +20,22 @@ test "contract: requestStop always wakes and cross-thread notify handoff has no 
     notifier.open(loop, &state, State.onNotify);
     defer notifier.close();
 
-    var ready: std.atomic.Value(bool) = .init(false);
     var driver_opt: ?std.Thread = try std.Thread.spawn(.{}, struct {
-        fn run(l: *wake_loop.Loop, r: *std.atomic.Value(bool)) void {
-            r.store(true, .release);
+        fn run(l: *wake_loop.Loop) void {
             l.run(.{}) catch unreachable;
         }
-    }.run, .{ loop, &ready });
+    }.run, .{loop});
     defer if (driver_opt) |t| {
         loop.requestStop();
         t.join();
     };
 
     var attempts: usize = 0;
-    while (!ready.load(.acquire)) : (attempts += 1) {
+    while (loop.run_state.load(.acquire) != .running) : (attempts += 1) {
         if (attempts >= 2_000_000) return error.TimedOut;
         std.Thread.yield() catch std.atomic.spinLoopHint();
     }
-    // Create-thread notify and requestStop while another thread owns the drive session.
+    // Create-thread notify and requestStop only after confirming the driver has entered `run()`.
     try std.testing.expect(notifier.notify());
     loop.requestStop();
 
