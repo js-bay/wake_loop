@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const ohos_sysroot = b.option([]const u8, "ohos-sysroot", "OpenHarmony native sysroot directory for OHOS targets");
+    const ohos_clang = b.option([]const u8, "ohos-clang", "OpenHarmony SDK Clang wrapper for linking standalone OHOS stress executables");
     const tsan = b.option(bool, "tsan", "Build tests and stress executable with ThreadSanitizer") orelse false;
     const is_ohos = target.result.abi == .ohos or target.result.abi == .ohoseabi;
     const needs_libc = target.result.os.tag != .windows;
@@ -148,8 +149,31 @@ pub fn build(b: *std.Build) void {
         .name = "wake_loop_stress",
         .root_module = stress_mod,
     });
-    b.step("stress", "Run wake_loop native synchronization stress executable").dependOn(&b.addRunArtifact(stress_exe).step);
-    b.step("build-stress", "Build wake_loop stress executable without running it").dependOn(&stress_exe.step);
+    const stress_step = b.step("stress", "Run wake_loop native synchronization stress executable");
+    const build_stress_step = b.step("build-stress", "Build wake_loop stress executable without running it");
+    if (is_ohos) {
+        if (ohos_clang) |clang| {
+            const stress_obj = b.addObject(.{
+                .name = "wake_loop_stress",
+                .root_module = stress_mod,
+            });
+            const link = b.addSystemCommand(&.{clang});
+            link.addArgs(&.{ "-O2", "-o" });
+            const linked = link.addOutputFileArg("wake_loop_stress");
+            link.addFileArg(stress_obj.getEmittedBin());
+            link.addArgs(&.{ "-lm", "-pthread" });
+            const install_stress = b.addInstallBinFile(linked, "wake_loop_stress");
+            build_stress_step.dependOn(&install_stress.step);
+            stress_step.dependOn(&install_stress.step);
+        } else {
+            const fail_missing = b.addFail("OpenHarmony stress executable linking requires -Dohos-clang=<path-to-sdk-clang>");
+            build_stress_step.dependOn(&fail_missing.step);
+            stress_step.dependOn(&fail_missing.step);
+        }
+    } else {
+        stress_step.dependOn(&b.addRunArtifact(stress_exe).step);
+        build_stress_step.dependOn(&stress_exe.step);
+    }
 
     const check_tests_step = b.step("check-tests", "Compile tests, fuzz, bench, stress, and examples for the selected -Dtarget");
     check_tests_step.dependOn(&tests.step);
