@@ -505,7 +505,7 @@ pub const Loop = struct {
         if (self.timer_heap.capacity >= wanted_len) return;
         var capacity = @max(@as(usize, 8), self.timer_heap.capacity);
         while (capacity < wanted_len) capacity *= 2;
-        try self.timer_heap.ensureTotalCapacity(self.allocator, capacity);
+        try self.timer_heap.ensureTotalCapacityPrecise(self.allocator, capacity);
     }
 
     fn swapTimersLocked(self: *Loop, left: usize, right: usize) void {
