@@ -12,7 +12,7 @@ Version: `{{VERSION}}`
 | --- | --- | --- | --- | --- |
 | Linux, Android | `pthread_mutex_t` | `FUTEX_WAIT` / `FUTEX_WAKE` | Linux syscalls | `libc` + kernel |
 | OpenHarmony | SDK `pthread_mutex_t` (`-Dohos-sysroot`) | `FUTEX_WAIT` / `FUTEX_WAKE` | Linux syscalls | SDK headers, `libc`, kernel |
-| macOS, iOS | `pthread_mutex_t` | `pthread_cond_timedwait_relative_np` | `clock_gettime`, `nanosleep` | `libc` |
+| macOS, iOS | `os_unfair_lock` | atomic gen/waiters + `pthread_cond_timedwait_relative_np` | `clock_gettime`, `nanosleep` | `libc` |
 | Windows | `SRWLOCK` | `SRWLOCK` + `CONDITION_VARIABLE` | `GetTickCount64`, `Sleep` | `kernel32` |
 
 Non-multithreaded targets such as `wasm32-wasi` and `freestanding` are rejected at compile time with a clear error message.
@@ -31,6 +31,22 @@ This package exposes two modules from `build.zig`:
 ## `Loop` API
 
 {{LOOP_API}}
+
+## `Notifier` API
+
+{{NOTIFIER_API}}
+
+## `Timer` API
+
+{{TIMER_API}}
+
+## `Waiter` API
+
+{{WAITER_API}}
+
+## `Condition` API
+
+{{CONDITION_API}}
 
 ## Examples
 
@@ -65,14 +81,16 @@ This package exposes two modules from `build.zig`:
 
 Measured in `ReleaseFast` on Apple M6 (macOS 27.2.1 `arm64`) and Intel Core i7-11700 (Arch Linux `6.18.13 x86_64`), Zig `0.17.0`, median of 5 trials.
 
-| Workload (`ns/op`, lower is faster) | `wake_loop` (ARM64 / x86_64) | `libxev` | `libev` `4.22` | `libuv` `1.53.0` |
+| Workload (`ns/op`, lower is faster) | `wake_loop` (ARM64 / x86_64) | `libxev` | `libev` `4.33` | `libuv` `1.53.0` |
 | --- | ---: | ---: | ---: | ---: |
-| `notifier_coalesce_idle` (200K) | 4.01 / 5.77 | 265.94 / 112.32 | **1.38** / 10.71 | 13.18 / **4.90** |
-| `notifier_dispatch` (200K, drive) | **11.31** / **15.91** | 709.65 / 436.26 | 310.40 / 194.33 | 444.40 / 336.57 |
-| `timer_heap_1k_reschedule` (200K) | 16.70 / 26.47 | 19.62* / 3.19* | **8.81** / **11.94** | 39.72 / 51.65 |
-| `cross_thread_ping_pong` (10K rt) | **2,458** / **3,437** | 4,534 / 4,009 | 4,174 / 4,262 | 3,439 / 3,820 |
+| `notifier_coalesce_idle` (200K) | 2.68 / 5.98 | 215.82 / 110.02 | **1.32** / 10.72 | 10.95 / **4.48** |
+| `notifier_dispatch` (200K, drive) | **6.51** / **14.63** | 565.10 / 435.61 | 274.55 / 195.16 | 376.88 / 328.92 |
+| `timer_reschedule_single` (200K) | 3.05 / 7.27 | 15.49* / 1.49* | **2.24** / **3.32** | 3.13 / 5.22 |
+| `timer_heap_1k_random` (200K) | 12.14 / 20.99 | 15.68* / 3.15* | **8.42** / **11.84** | 45.95 / 51.54 |
+| `timer_heap_1k_cyclic` (200K) | **19.81** / 36.02 | 15.50* / 2.64* | 21.91 / **29.87** | 70.95 / 101.07 |
+| `cross_thread_ping_pong` (10K rt) | **2,409** / **3,470** | 2,654 / 4,072 | 4,581 / 4,099 | 3,159 / 3,893 |
 
-`wake_loop` acquires `events_mutex` on every `Notifier`/`Timer` call; `libev` and `libuv` timers are single-threaded. \*`libxev` defers timer heap mutations until `loop.run()`. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology, before/after optimization tables, handle sizes, and fairness caveats.
+`wake_loop` acquires `events_mutex` on every `Notifier`/`Timer` call (`os_unfair_lock` ~2.5 ns on Apple M6, `pthread_mutex_t` ~4.9 ns on i7-11700); `libev` and `libuv` timers are single-threaded. \*`libxev` defers timer heap mutations until `loop.run()`. Stripped `ReleaseFast` probe size is `7.9–9.1 KB` with zero `std.Io.Threaded` symbols. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology, round-by-round progression, handle sizes, and fairness caveats.
 
 ## Build and verification commands
 

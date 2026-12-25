@@ -3,53 +3,205 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   native:
+    name: Native (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-      - run: zig build test-fmt
-      - run: zig build check-docs
-      - run: zig build test --summary all
-      - run: zig build test -Doptimize=ReleaseSafe --summary all
-      - run: zig build test -Doptimize=ReleaseFast --summary all
-      - run: zig build stress -Doptimize=ReleaseFast
+
+      - name: Install Zig 0.17.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)
+              url='https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz'
+              expect='1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'
+              ;;
+            Linux-ARM64)
+              url='https://ziglang.org/download/0.17.0/zig-aarch64-linux-0.17.0.tar.xz'
+              expect='9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8'
+              ;;
+            macOS-X64)
+              url='https://ziglang.org/download/0.17.0/zig-x86_64-macos-0.17.0.tar.xz'
+              expect='4f9a1c5269aa17ebda5e6d3c2b89d6cbf36f7d2b22a0306e9ab98f25f95529c6'
+              ;;
+            macOS-ARM64)
+              url='https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz'
+              expect='b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a'
+              ;;
+            Windows-X64)
+              url='https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip'
+              expect='b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428'
+              ;;
+            *)
+              echo "Unsupported runner: ${RUNNER_OS}-${RUNNER_ARCH}"
+              exit 1
+              ;;
+          esac
+
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            archive="${RUNNER_TEMP}/zig-0.17.0.zip"
+          else
+            archive="${RUNNER_TEMP}/zig-0.17.0.tar.xz"
+          fi
+          curl -fsSL "$url" -o "$archive"
+          if command -v sha256sum >/dev/null 2>&1; then
+            got="$(sha256sum < "$archive" | awk '{print $1}')"
+          else
+            got="$(shasum -a 256 < "$archive" | awk '{print $1}')"
+          fi
+          if [[ "$got" != "$expect" ]]; then
+            echo "sha256 mismatch: ${got} != ${expect}"
+            exit 1
+          fi
+
+          dest="${RUNNER_TEMP}/zig-0.17.0"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            archive_win="$(cygpath -w "$archive")"
+            dest_win="$(cygpath -w "$dest")"
+            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$archive_win' -DestinationPath '$dest_win' -Force"
+          else
+            tar -xJf "$archive" -C "$dest"
+          fi
+          top="$(find "$dest" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          if [[ "$RUNNER_OS" == "Windows" ]] && command -v cygpath >/dev/null 2>&1; then
+            top="$(cygpath -w "$top")"
+          fi
+          echo "$top" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: zig build test-fmt
+
+      - name: Check documentation sync
+        if: matrix.os == 'ubuntu-latest'
+        run: zig build check-docs
+
+      - name: Run tests (Debug)
+        run: zig build test --summary all
+
+      - name: Run tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: Run tests (ReleaseFast)
+        run: zig build test -Doptimize=ReleaseFast --summary all
+
+      - name: Run stress test (ReleaseFast)
+        run: zig build stress -Doptimize=ReleaseFast
+
+      - name: Run benchmark
+        run: zig build bench
+
+      - name: Cross-compile supported targets and verify wasm32-wasi rejection
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in x86-linux-musl arm-linux-musleabihf aarch64-linux-musl x86-windows-gnu x86_64-windows-gnu aarch64-windows-gnu s390x-linux-musl; do
+            echo "Checking target: $target"
+            zig build check-tests -Dtarget="$target"
+          done
+          if zig build check-tests -Dtarget=wasm32-wasi > "${RUNNER_TEMP}/wasm-reject.log" 2>&1; then
+            echo "Expected wasm32-wasi to fail at compile time"
+            exit 1
+          fi
+          grep -q "wake_loop supports only native multithreaded targets" "${RUNNER_TEMP}/wasm-reject.log"
 
   tsan:
+    name: ThreadSanitizer (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-      - run: zig build test -Dtsan=true --summary all
-      - run: zig build stress -Dtsan=true
 
-  cross-compile:
+      - name: Install Zig 0.17.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz'
+          expect='1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'
+          archive="${RUNNER_TEMP}/zig-0.17.0.tar.xz"
+          curl -fsSL "$url" -o "$archive"
+          got="$(sha256sum < "$archive" | awk '{print $1}')"
+          [[ "$got" == "$expect" ]]
+          dest="${RUNNER_TEMP}/zig-0.17.0"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar -xJf "$archive" -C "$dest"
+          find "$dest" -mindepth 1 -maxdepth 1 -type d -print -quit >> "$GITHUB_PATH"
+
+      - name: Run test suite under ThreadSanitizer
+        run: zig build test -Dtsan=true --summary all
+
+      - name: Run stress test under ThreadSanitizer
+        run: zig build stress -Dtsan=true
+
+  emulated:
+    name: Emulated (${{ matrix.target }}, ${{ matrix.optimize }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86-linux-musl
-          - arm-linux-musleabihf
-          - aarch64-linux-musl
-          - x86-windows-gnu
-          - x86_64-windows-gnu
-          - aarch64-windows-gnu
-          - s390x-linux-musl
+        include:
+          - target: x86-linux-musl
+            qemu: qemu-i386-static
+            optimize: Debug
+          - target: arm-linux-musleabihf
+            qemu: qemu-arm-static
+            optimize: Debug
+          - target: arm-linux-musleabihf
+            qemu: qemu-arm-static
+            optimize: ReleaseSafe
+          - target: aarch64-linux-musl
+            qemu: qemu-aarch64-static
+            optimize: Debug
+          - target: s390x-linux-musl
+            qemu: qemu-s390x-static
+            optimize: Debug
     steps:
       - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-      - run: zig build check-tests -Dtarget=${{ matrix.target }}
+
+      - name: Install Zig 0.17.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz'
+          expect='1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'
+          archive="${RUNNER_TEMP}/zig-0.17.0.tar.xz"
+          curl -fsSL "$url" -o "$archive"
+          got="$(sha256sum < "$archive" | awk '{print $1}')"
+          [[ "$got" == "$expect" ]]
+          dest="${RUNNER_TEMP}/zig-0.17.0"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar -xJf "$archive" -C "$dest"
+          find "$dest" -mindepth 1 -maxdepth 1 -type d -print -quit >> "$GITHUB_PATH"
+
+      - name: Install QEMU user-mode emulators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
+      - name: Build static test and fuzz binaries and execute under QEMU
+        run: |
+          zig build build-tests -Dtarget="${{ matrix.target }}" -Doptimize="${{ matrix.optimize }}"
+          qemu_bin="${{ matrix.qemu }}"
+          if ! command -v "$qemu_bin" >/dev/null 2>&1; then
+            qemu_bin="${qemu_bin%-static}"
+          fi
+          "$qemu_bin" ./zig-out/bin/test
+          "$qemu_bin" ./zig-out/bin/fuzz_test

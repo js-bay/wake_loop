@@ -82,7 +82,6 @@ pub const Timer = struct {
     callback: ?*const fn (?*anyopaque, *Timer) void = null,
     state: State = .closed,
     deadline_ms: u64 = 0,
-    sequence: u64 = 0,
     heap_index: usize = 0,
     reserved: bool = false,
     registered_next: ?*Timer = null,
@@ -103,8 +102,8 @@ pub const Timer = struct {
         defer loop.events_mutex.unlock();
         if (self.state == .closed) return error.Closed;
         if (self.reserved) return;
-        const needed = loop.timer_heap.items.len + loop.unscheduled_reserved_count + (if (self.state == .heap) @as(usize, 0) else @as(usize, 1));
-        try loop.ensureTimerCapacityLocked(needed);
+        const needed = loop.timer_heap.len + loop.unscheduled_reserved_count + (if (self.state == .heap) @as(usize, 0) else @as(usize, 1));
+        try loop.ensureTimerCapacitySlow(needed);
         self.reserved = true;
         if (self.state != .heap) loop.unscheduled_reserved_count += 1;
     }
@@ -112,45 +111,52 @@ pub const Timer = struct {
     /// Schedules a one-shot callback at `deadline_ms` in the `Loop.nowMs()` time domain. On failure, any previous schedule stays intact.
     pub fn startAt(self: *Timer, deadline_ms: u64) Error!void {
         const loop = self.loop orelse return error.Closed;
-        loop.events_mutex.lock();
-        defer loop.events_mutex.unlock();
-        if (self.state == .closed) return error.Closed;
-        const was_in_heap = (self.state == .heap);
-        if (!self.reserved and !was_in_heap) {
-            try loop.ensureTimerCapacityLocked(loop.timer_heap.items.len + loop.unscheduled_reserved_count + 1);
-        }
-        const has_root = loop.timer_heap.items.len != 0;
-        const prev_root_deadline = if (has_root) loop.timer_heap.items[0].deadline_ms else 0;
-        const should_wake = !has_root or deadline_ms < prev_root_deadline;
-        if (was_in_heap) {
-            const old_deadline = self.deadline_ms;
-            self.deadline_ms = deadline_ms;
-            self.sequence = loop.next_timer_sequence;
-            loop.next_timer_sequence +%= 1;
-            const idx = self.heap_index;
-            if (deadline_ms < old_deadline) {
-                if (idx != 0) loop.siftTimerUpLocked(idx);
-            } else if (loop.timer_heap.items.len > 1) {
-                loop.siftTimerDownLocked(idx);
-                if (deadline_ms == old_deadline and idx != 0 and self.heap_index == idx) {
-                    loop.siftTimerUpLocked(idx);
-                }
+        var should_wake = false;
+        {
+            loop.events_mutex.lock();
+            defer loop.events_mutex.unlock();
+            if (self.state == .closed) return error.Closed;
+            const was_in_heap = (self.state == .heap);
+            if (!self.reserved and !was_in_heap) {
+                try loop.ensureTimerCapacitySlow(loop.timer_heap.len + loop.unscheduled_reserved_count + 1);
             }
-            if (should_wake) loop.wakeForEvent();
-            return;
+            const seq = loop.next_timer_sequence;
+            loop.next_timer_sequence +%= 1;
+            const new_key = Loop.makeTimerKey(deadline_ms, seq);
+            if (was_in_heap) {
+                const idx = self.heap_index;
+                const keys = loop.timer_heap.items(.key);
+                const old_key = keys[idx];
+                const root_deadline: u64 = if (idx == 0) self.deadline_ms else @intCast(keys[0] >> 64);
+                should_wake = deadline_ms < root_deadline;
+                self.deadline_ms = deadline_ms;
+                if (new_key < old_key) {
+                    if (idx != 0) {
+                        loop.siftTimerUpLocked(idx, new_key, self);
+                    } else {
+                        keys[0] = new_key;
+                    }
+                } else if (keys.len > 1) {
+                    loop.siftTimerDownLocked(idx, new_key, self);
+                } else {
+                    keys[0] = new_key;
+                }
+            } else {
+                const heap_len = loop.timer_heap.len;
+                const root_deadline: u64 = if (heap_len != 0) @intCast(loop.timer_heap.items(.key)[0] >> 64) else 0;
+                should_wake = heap_len == 0 or deadline_ms < root_deadline;
+                if (self.state == .ready) loop.removeTimerReadyLocked(self);
+                self.deadline_ms = deadline_ms;
+                if (self.reserved) {
+                    std.debug.assert(loop.unscheduled_reserved_count != 0);
+                    loop.unscheduled_reserved_count -= 1;
+                }
+                self.state = .heap;
+                self.heap_index = heap_len;
+                loop.timer_heap.appendAssumeCapacity(.{ .key = new_key, .timer = self });
+                if (heap_len != 0) loop.siftTimerUpLocked(heap_len, new_key, self);
+            }
         }
-        if (self.state == .ready) loop.removeTimerReadyLocked(self);
-        self.deadline_ms = deadline_ms;
-        self.sequence = loop.next_timer_sequence;
-        loop.next_timer_sequence +%= 1;
-        if (self.reserved) {
-            std.debug.assert(loop.unscheduled_reserved_count != 0);
-            loop.unscheduled_reserved_count -= 1;
-        }
-        self.state = .heap;
-        self.heap_index = loop.timer_heap.items.len;
-        loop.timer_heap.appendAssumeCapacity(self);
-        loop.siftTimerUpLocked(self.heap_index);
         if (should_wake) loop.wakeForEvent();
     }
 
@@ -166,9 +172,15 @@ pub const Timer = struct {
         const loop = self.loop orelse return false;
         loop.events_mutex.lock();
         defer loop.events_mutex.unlock();
-        if (self.state != .heap and self.state != .ready) return false;
-        loop.removeTimerScheduleLocked(self);
-        return true;
+        if (self.state == .heap) {
+            loop.removeTimerHeapLocked(self);
+            return true;
+        }
+        if (self.state == .ready) {
+            loop.removeTimerReadyLocked(self);
+            return true;
+        }
+        return false;
     }
 
     /// Cancels and detaches the timer from its loop.
@@ -230,6 +242,15 @@ pub const Loop = struct {
         dispatch: DispatchOptions = .{},
     };
 
+    const TimerHeapEntry = struct {
+        key: u128,
+        timer: *Timer,
+    };
+
+    inline fn makeTimerKey(deadline_ms: u64, sequence: u64) u128 {
+        return (@as(u128, deadline_ms) << 64) | @as(u128, sequence);
+    }
+
     allocator: std.mem.Allocator,
     waiter: Waiter = .init,
     run_state: std.atomic.Value(RunState) = .init(.idle),
@@ -240,7 +261,7 @@ pub const Loop = struct {
     notifier_ready_head: ?*Notifier = null,
     notifier_ready_tail: ?*Notifier = null,
     timer_registered: ?*Timer = null,
-    timer_heap: std.ArrayList(*Timer) = .empty,
+    timer_heap: std.MultiArrayList(TimerHeapEntry) = .empty,
     timer_ready_head: ?*Timer = null,
     timer_ready_tail: ?*Timer = null,
     next_timer_sequence: u64 = 0,
@@ -258,7 +279,7 @@ pub const Loop = struct {
     /// Detaches all remaining handles without invoking callbacks and frees the loop. Finish all driving, waiting, waking, and notifying threads before calling `destroy`; do not call from a callback.
     pub fn destroy(self: *Loop) void {
         if (comptime use_tls_wake_skip) std.debug.assert(driving_loop != self);
-        std.debug.assert(self.run_state.load(.acquire) == .idle);
+        if (std.debug.runtime_safety) std.debug.assert(self.run_state.load(.acquire) == .idle);
         self.events_mutex.lock();
         std.debug.assert(!self.dispatching_events);
         var notifier = self.notifier_registered;
@@ -329,7 +350,7 @@ pub const Loop = struct {
 
     /// Ends the drive session opened by `enterDrive`. Must be called on the same thread that entered the session.
     pub fn leaveDrive(self: *Loop) void {
-        std.debug.assert(self.run_state.load(.acquire) != .idle);
+        if (std.debug.runtime_safety) std.debug.assert(self.run_state.load(.acquire) != .idle);
         if (comptime use_tls_wake_skip) {
             std.debug.assert(driving_loop == self);
             driving_loop = null;
@@ -379,8 +400,28 @@ pub const Loop = struct {
         var remaining = options.max_callbacks;
 
         self.events_mutex.lock();
+        // Fast path for the common default dispatch(.{}) with zero timers and at most one pending notifier.
+        if (options.max_callbacks == null and options.max_ms == null and self.clock_fn == null and
+            self.timer_heap.len == 0 and self.notifier_ready_head == null and self.timer_ready_head == null)
+        {
+            if (self.notifier_pending_head) |head| {
+                if (head.queue_next == null) {
+                    self.notifier_pending_head = null;
+                    self.notifier_pending_tail = null;
+                    head.state = .idle;
+                    const cb = head.callback.?;
+                    const ctx = head.ctx;
+                    self.events_mutex.unlock();
+                    cb(ctx, head);
+                    return;
+                }
+            } else {
+                self.events_mutex.unlock();
+                return;
+            }
+        }
         self.snapshotNotifiersLocked();
-        if (self.timer_heap.items.len != 0) {
+        if (self.timer_heap.len != 0) {
             if (!need_eager_clock) turn_started = sync.monotonicMs();
             self.snapshotTimersLocked(turn_started);
         }
@@ -434,8 +475,8 @@ pub const Loop = struct {
         if (self.notifier_pending_head != null or self.notifier_ready_head != null or self.timer_ready_head != null) {
             return .ready;
         }
-        if (self.timer_heap.items.len == 0) return .idle;
-        return .{ .at = self.timer_heap.items[0].deadline_ms };
+        if (self.timer_heap.len == 0) return .idle;
+        return .{ .at = @intCast(self.timer_heap.items(.key)[0] >> 64) };
     }
 
     /// Drives the loop until `requestStop()` is called or `options.deadline_ms` is reached. Under a custom clock, future deadlines park only for external wakes rather than sleeping virtual delays as wall time.
@@ -553,57 +594,99 @@ pub const Loop = struct {
         target.registered_prev = null;
     }
 
-    fn timerBefore(left: *Timer, right: *Timer) bool {
-        return left.deadline_ms < right.deadline_ms or (left.deadline_ms == right.deadline_ms and left.sequence < right.sequence);
-    }
-
-    fn siftTimerUpLocked(self: *Loop, start: usize) void {
-        var index = start;
-        while (index != 0) {
-            const parent = (index - 1) / 2;
-            if (!timerBefore(self.timer_heap.items[index], self.timer_heap.items[parent])) break;
-            self.swapTimersLocked(index, parent);
-            index = parent;
+    fn siftTimerUpLocked(self: *Loop, start: usize, key: u128, timer: *Timer) void {
+        const keys = self.timer_heap.items(.key);
+        const timers = self.timer_heap.items(.timer);
+        var idx = start;
+        while (idx != 0) {
+            const parent = (idx - 1) >> 2;
+            const parent_key = keys[parent];
+            if (key >= parent_key) break;
+            const parent_timer = timers[parent];
+            keys[idx] = parent_key;
+            timers[idx] = parent_timer;
+            parent_timer.heap_index = idx;
+            idx = parent;
         }
+        keys[idx] = key;
+        timers[idx] = timer;
+        timer.heap_index = idx;
     }
 
-    fn siftTimerDownLocked(self: *Loop, start: usize) void {
-        var index = start;
+    fn siftTimerDownLocked(self: *Loop, start: usize, key: u128, timer: *Timer) void {
+        const keys = self.timer_heap.items(.key);
+        const timers = self.timer_heap.items(.timer);
+        const len = keys.len;
+        var idx = start;
         while (true) {
-            const left = index * 2 + 1;
-            if (left >= self.timer_heap.items.len) return;
-            const right = left + 1;
-            const child = if (right < self.timer_heap.items.len and timerBefore(self.timer_heap.items[right], self.timer_heap.items[left])) right else left;
-            if (!timerBefore(self.timer_heap.items[child], self.timer_heap.items[index])) return;
-            self.swapTimersLocked(index, child);
-            index = child;
+            const c0 = (idx << 2) + 1;
+            if (c0 >= len) break;
+            var min_idx = c0;
+            var min_key = keys[c0];
+            if (c0 + 3 < len) {
+                const k1 = keys[c0 + 1];
+                if (k1 < min_key) {
+                    min_idx = c0 + 1;
+                    min_key = k1;
+                }
+                const k2 = keys[c0 + 2];
+                if (k2 < min_key) {
+                    min_idx = c0 + 2;
+                    min_key = k2;
+                }
+                const k3 = keys[c0 + 3];
+                if (k3 < min_key) {
+                    min_idx = c0 + 3;
+                    min_key = k3;
+                }
+            } else if (c0 + 1 < len) {
+                const k1 = keys[c0 + 1];
+                if (k1 < min_key) {
+                    min_idx = c0 + 1;
+                    min_key = k1;
+                }
+                if (c0 + 2 < len) {
+                    const k2 = keys[c0 + 2];
+                    if (k2 < min_key) {
+                        min_idx = c0 + 2;
+                        min_key = k2;
+                    }
+                }
+            }
+            if (key <= min_key) break;
+            const min_timer = timers[min_idx];
+            keys[idx] = min_key;
+            timers[idx] = min_timer;
+            min_timer.heap_index = idx;
+            idx = min_idx;
         }
+        keys[idx] = key;
+        timers[idx] = timer;
+        timer.heap_index = idx;
     }
 
-    fn ensureTimerCapacityLocked(self: *Loop, wanted_len: usize) error{OutOfMemory}!void {
+    // Out-of-line so Timer.startAt avoids a 12-register prologue on reserved/in-heap fast paths.
+    noinline fn ensureTimerCapacitySlow(self: *Loop, wanted_len: usize) error{OutOfMemory}!void {
         if (self.timer_heap.capacity >= wanted_len) return;
         var capacity = @max(@as(usize, 8), self.timer_heap.capacity);
         while (capacity < wanted_len) capacity *= 2;
-        try self.timer_heap.ensureTotalCapacityPrecise(self.allocator, capacity);
-    }
-
-    fn swapTimersLocked(self: *Loop, left: usize, right: usize) void {
-        const a = self.timer_heap.items[left];
-        const b = self.timer_heap.items[right];
-        self.timer_heap.items[left] = b;
-        self.timer_heap.items[right] = a;
-        a.heap_index = right;
-        b.heap_index = left;
+        try self.timer_heap.ensureTotalCapacity(self.allocator, capacity);
     }
 
     fn removeTimerHeapLocked(self: *Loop, handle: *Timer) void {
         const index = handle.heap_index;
-        const last = self.timer_heap.pop().?;
-        if (index < self.timer_heap.items.len) {
-            self.timer_heap.items[index] = last;
-            last.heap_index = index;
-            self.siftTimerDownLocked(index);
-            self.siftTimerUpLocked(last.heap_index);
+        const last_index = self.timer_heap.len - 1;
+        const keys = self.timer_heap.items(.key);
+        const timers = self.timer_heap.items(.timer);
+        const last_key = keys[last_index];
+        const last_timer = timers[last_index];
+        self.timer_heap.len = last_index;
+        if (index < last_index) {
+            if (index != 0 and last_key < keys[(index - 1) >> 2]) {
+                self.siftTimerUpLocked(index, last_key, last_timer);
+            } else {
+                self.siftTimerDownLocked(index, last_key, last_timer);
+            }
         }
         handle.state = .idle;
         if (handle.reserved) self.unscheduled_reserved_count += 1;
@@ -646,8 +729,10 @@ pub const Loop = struct {
     }
 
     fn snapshotTimersLocked(self: *Loop, now_ms: u64) void {
-        while (self.timer_heap.items.len != 0 and self.timer_heap.items[0].deadline_ms <= now_ms) {
-            const timer = self.timer_heap.items[0];
+        while (self.timer_heap.len != 0) {
+            const keys = self.timer_heap.items(.key);
+            if (@as(u64, @intCast(keys[0] >> 64)) > now_ms) break;
+            const timer = self.timer_heap.items(.timer)[0];
             self.removeTimerHeapLocked(timer);
             timer.state = .ready;
             timer.ready_next = null;

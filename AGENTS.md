@@ -10,10 +10,11 @@
 - Keep `Generation` uniformly 32 bits wide and opaque (`enum(u32) { _ }`) on every supported target.
 - Keep `wake_native` free of imports from `loop.zig` or `root.zig`.
 - No `std.atomic.Value(u64)` in production code or tests so 32-bit targets compile cleanly.
+- In `ReleaseFast`/`ReleaseSmall`, route fatal runtime invariants through a cold helper that uses `@trap()` (keeping `@panic(msg)` for `Debug`/`ReleaseSafe`) so `std.debug.defaultPanic` does not pull `std.Io.Threaded` into library builds.
 
 ## Documentation Sync
 
-- `README.md` is generated from `docs/README.template.md`, `tools/docgen.zig` (which comptime-checks public exports against `src/root.zig` and `Loop`), and `examples/*.zig`. Run `zig build docs` after API or example changes; never hand-edit `README.md`.
+- `README.md` is generated from `docs/README.template.md`, `tools/docgen.zig` (which comptime-checks and renders public exports for `wake_loop`, `Loop`, `Notifier`, `Timer`, `Waiter`, and `Condition`), and `examples/*.zig`. Run `zig build docs` after API or example changes; never hand-edit `README.md`.
 
 ## Verification
 
@@ -23,8 +24,8 @@ Before committing:
 - `zig build check-docs`
 - `zig build test --summary all`
 - `zig build test -Doptimize=ReleaseSafe --summary all`
-- `zig build check-tests -Dtarget=x86-linux-musl`
-- `zig build check-tests -Dtarget=arm-linux-musleabihf`
-- `zig build check-tests -Dtarget=x86-windows-gnu`
-- `zig build check-tests -Dtarget=x86_64-windows-gnu`
-- `zig build check-tests -Dtarget=s390x-linux-musl`
+- `zig build test -Doptimize=ReleaseFast --summary all`
+- `zig build stress -Doptimize=ReleaseFast`
+- `zig build bench`
+- `zig build test -Dtsan=true --summary all` and `zig build stress -Dtsan=true` (on Linux)
+- `zig build check-tests -Dtarget=<target>` for supported targets, plus `qemu-user` runs on static `-musl` 32-bit/big-endian targets in CI

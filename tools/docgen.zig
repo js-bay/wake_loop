@@ -162,6 +162,14 @@ fn generateReadme(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
             try renderTable(w, &top_level_docs);
         } else if (std.mem.eql(u8, line, "{{LOOP_API}}")) {
             try renderTable(w, &loop_docs);
+        } else if (std.mem.eql(u8, line, "{{NOTIFIER_API}}")) {
+            try renderTable(w, &notifier_docs);
+        } else if (std.mem.eql(u8, line, "{{TIMER_API}}")) {
+            try renderTable(w, &timer_docs);
+        } else if (std.mem.eql(u8, line, "{{WAITER_API}}")) {
+            try renderTable(w, &waiter_docs);
+        } else if (std.mem.eql(u8, line, "{{CONDITION_API}}")) {
+            try renderTable(w, &condition_docs);
         } else if (std.mem.eql(u8, line, "{{BUILD_STEPS}}")) {
             try renderBuildSteps(w);
         } else if (std.mem.startsWith(u8, line, "{{EXAMPLE:") and std.mem.endsWith(u8, line, "}}")) {

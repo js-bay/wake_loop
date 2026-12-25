@@ -18,6 +18,7 @@ const doc_build_steps = [_][]const u8{
     "zig build fuzz --summary all\tRun randomized state-machine fuzz tests",
     "zig build bench\tRun wake_loop microbenchmark",
     "zig build stress -Doptimize=ReleaseFast\tBuild and run native synchronization stress executable",
+    "zig build build-tests -Dtarget=<target>\tBuild test and fuzz executables without running them",
     "zig build check-tests -Dtarget=<target>\tCompile tests, benchmarks, and examples for a supported target",
 };
 
@@ -174,6 +175,10 @@ pub fn build(b: *std.Build) void {
         stress_step.dependOn(&b.addRunArtifact(stress_exe).step);
         build_stress_step.dependOn(&stress_exe.step);
     }
+
+    const build_tests_step = b.step("build-tests", "Build test and fuzz executables without running them");
+    build_tests_step.dependOn(&b.addInstallArtifact(tests, .{ .dest_sub_path = "test" }).step);
+    build_tests_step.dependOn(&b.addInstallArtifact(fuzz_tests, .{ .dest_sub_path = "fuzz_test" }).step);
 
     const check_tests_step = b.step("check-tests", "Compile tests, fuzz, bench, stress, and examples for the selected -Dtarget");
     check_tests_step.dependOn(&tests.step);

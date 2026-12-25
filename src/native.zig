@@ -16,6 +16,15 @@ comptime {
     }
 }
 
+// Keep @panic messages in Debug/ReleaseSafe, but trap directly in ReleaseFast/ReleaseSmall so defaultPanic does not pull std.Io.Threaded into library builds.
+inline fn coldFail(comptime message: []const u8) noreturn {
+    @branchHint(.cold);
+    if (builtin.mode == .debug or builtin.mode == .safe) {
+        @panic(message);
+    }
+    @trap();
+}
+
 /// Opaque equality-only generation token returned by `Waiter.generation`.
 ///
 /// The counter wraps at 32 bits on every supported platform so behavior stays uniform across 32-bit and 64-bit targets. Only compare generations for equality (`==` / `!=`).
@@ -24,7 +33,7 @@ pub const Generation = enum(u32) { _ };
 /// Blocking native mutex for shared state.
 ///
 /// Construct with `.{}` at its final address, then call `lock`, `unlock`, or `tryLock`. Do not copy after first use or lock recursively. Call `deinit` only after all threads have finished using it.
-pub const Mutex = if (is_windows) WindowsMutex else PthreadMutex;
+pub const Mutex = if (is_windows) WindowsMutex else if (is_darwin) DarwinMutex else PthreadMutex;
 
 const pthread_api = if (is_ohos) @import("ohos_pthread") else std.c;
 
@@ -46,6 +55,25 @@ const WindowsMutex = struct {
     pub fn deinit(_: *WindowsMutex) void {}
 };
 
+// Public Apple API (macOS 10.12+ / iOS 10.0+); 4 bytes, no destroy syscall, faster than pthread_mutex_t on uncontended hot paths.
+const DarwinMutex = struct {
+    inner: OsUnfairLock = .{},
+
+    pub fn lock(self: *DarwinMutex) void {
+        os_unfair_lock_lock(&self.inner);
+    }
+
+    pub fn unlock(self: *DarwinMutex) void {
+        os_unfair_lock_unlock(&self.inner);
+    }
+
+    pub fn tryLock(self: *DarwinMutex) bool {
+        return os_unfair_lock_trylock(&self.inner);
+    }
+
+    pub fn deinit(_: *DarwinMutex) void {}
+};
+
 const PthreadMutex = struct {
     inner: pthread_api.pthread_mutex_t = if (is_ohos) pthread_api.wake_loop_mutex_initializer else std.c.PTHREAD_MUTEX_INITIALIZER,
 
@@ -61,7 +89,7 @@ const PthreadMutex = struct {
         const result = pthreadResultCode(pthread_api.pthread_mutex_trylock(&self.inner));
         if (result == 0) return true;
         if (result == pthread_busy) return false;
-        @panic("mutex tryLock failed");
+        coldFail("mutex tryLock failed");
     }
 
     pub fn deinit(self: *PthreadMutex) void {
@@ -75,8 +103,8 @@ fn pthreadResultCode(result: anytype) c_int {
 
 const pthread_busy: c_int = if (is_ohos) pthread_api.EBUSY else @intCast(@backingInt(std.posix.E.BUSY));
 
-fn checkPthreadResult(result: anytype, message: []const u8) void {
-    if (pthreadResultCode(result) != 0) @panic(message);
+fn checkPthreadResult(result: anytype, comptime message: []const u8) void {
+    if (pthreadResultCode(result) != 0) coldFail(message);
 }
 
 const WindowsState = struct {
@@ -85,10 +113,12 @@ const WindowsState = struct {
     generation_value: u32 = 0,
 };
 
+// Atomic generation + Dekker waiter count skips pthread_mutex/pthread_cond_signal when no thread is sleeping.
 const DarwinState = struct {
     mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     condition: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
-    generation_value: u32 = 0,
+    generation_value: std.atomic.Value(u32) = .init(0),
+    waiters: std.atomic.Value(u32) = .init(0),
 };
 
 // Linux, Android, and OpenHarmony wait directly on the 32-bit futex word so timeouts remain monotonic and 32-bit targets need no 64-bit atomics.
@@ -105,7 +135,7 @@ pub fn destroy(state: *State) void {
         const cond_result = std.c.pthread_cond_destroy(&state.condition);
         const mutex_result = std.c.pthread_mutex_destroy(&state.mutex);
         if (@backingInt(cond_result) != 0 or @backingInt(mutex_result) != 0) {
-            @panic("waiter destroyed while in use");
+            coldFail("waiter destroyed while in use");
         }
     }
 }
@@ -116,12 +146,7 @@ pub fn generation(state: *State) Generation {
         defer ReleaseSRWLockExclusive(&state.mutex);
         return @fromBackingInt(@intCast(state.generation_value));
     }
-    if (comptime is_linux) {
-        return @fromBackingInt(@intCast(state.generation_value.load(.acquire)));
-    }
-    lockPthread(&state.mutex);
-    defer unlockPthread(&state.mutex);
-    return @fromBackingInt(@intCast(state.generation_value));
+    return @fromBackingInt(@intCast(state.generation_value.load(.acquire)));
 }
 
 pub fn signal(state: *State) void {
@@ -144,11 +169,13 @@ fn wake(state: *State, all: bool) void {
             futexWake(&state.generation_value, if (all) @intCast(std.math.maxInt(i32)) else 1);
         }
     } else {
-        lockPthread(&state.mutex);
-        state.generation_value +%= 1;
-        const result = if (all) std.c.pthread_cond_broadcast(&state.condition) else std.c.pthread_cond_signal(&state.condition);
-        unlockPthread(&state.mutex);
-        if (@backingInt(result) != 0) @panic("waiter wake failed");
+        _ = state.generation_value.fetchAdd(1, .seq_cst);
+        if (state.waiters.load(.seq_cst) != 0) {
+            lockPthread(&state.mutex);
+            const result = if (all) std.c.pthread_cond_broadcast(&state.condition) else std.c.pthread_cond_signal(&state.condition);
+            unlockPthread(&state.mutex);
+            if (@backingInt(result) != 0) coldFail("waiter wake failed");
+        }
     }
 }
 
@@ -161,41 +188,55 @@ pub fn waitUntilChange(state: *State, expected_generation: Generation, timeout_m
 const max_wait_chunk_ms: u64 = std.math.maxInt(u32) - 1;
 
 fn waitDarwin(state: *DarwinState, expected_generation: Generation, timeout_ms: ?u64) bool {
-    const deadline = if (timeout_ms) |ms| addMilliseconds(monotonicMs(), ms) else null;
     const expected: u32 = @backingInt(expected_generation);
+    if (state.generation_value.load(.acquire) != expected) return true;
+    const initial_now = if (timeout_ms != null) monotonicMs() else 0;
+    const deadline = if (timeout_ms) |ms| addMilliseconds(initial_now, ms) else null;
     const timed_out: c_int = @intCast(@backingInt(std.posix.E.TIMEDOUT));
     lockPthread(&state.mutex);
     defer unlockPthread(&state.mutex);
-    while (state.generation_value == expected) {
+    // Dekker pairing with wake(): increment waiters (seq_cst) before re-checking generation (seq_cst).
+    _ = state.waiters.fetchAdd(1, .seq_cst);
+    defer _ = state.waiters.fetchSub(1, .release);
+    var have_now = timeout_ms != null;
+    var cached_now = initial_now;
+    while (state.generation_value.load(.seq_cst) == expected) {
         if (deadline) |end| {
-            const now = monotonicMs();
+            const now = if (have_now) cached_now else monotonicMs();
+            have_now = false;
             if (now >= end) return false;
             const chunk = @min(end - now, max_wait_chunk_ms);
             var relative = millisecondsTimespec(chunk);
             const result = pthread_cond_timedwait_relative_np(&state.condition, &state.mutex, &relative);
-            if (result != 0 and result != timed_out) @panic("waiter wait failed");
+            if (result != 0 and result != timed_out) coldFail("waiter wait failed");
+            cached_now = 0;
         } else {
             const result = std.c.pthread_cond_wait(&state.condition, &state.mutex);
-            if (@backingInt(result) != 0) @panic("waiter wait failed");
+            if (@backingInt(result) != 0) coldFail("waiter wait failed");
         }
     }
     return true;
 }
 
 fn waitFutex(state: *FutexState, expected_generation: Generation, timeout_ms: ?u64) bool {
-    const deadline = if (timeout_ms) |ms| addMilliseconds(monotonicMs(), ms) else null;
     const expected: u32 = @backingInt(expected_generation);
     if (state.generation_value.load(.acquire) != expected) return true;
+    const initial_now = if (timeout_ms != null) monotonicMs() else 0;
+    const deadline = if (timeout_ms) |ms| addMilliseconds(initial_now, ms) else null;
     // Dekker pairing with wake(): increment waiters (seq_cst) before re-checking generation (seq_cst).
     _ = state.waiters.fetchAdd(1, .seq_cst);
     defer _ = state.waiters.fetchSub(1, .release);
+    var have_now = timeout_ms != null;
+    var cached_now = initial_now;
     while (state.generation_value.load(.seq_cst) == expected) {
         var timeout: ?std.os.linux.timespec = null;
         if (deadline) |end| {
-            const now = monotonicMs();
+            const now = if (have_now) cached_now else monotonicMs();
+            have_now = false;
             if (now >= end) return false;
             const chunk = @min(end - now, max_wait_chunk_ms);
             timeout = millisecondsTimespecLinux(chunk);
+            cached_now = 0;
         }
         futexWait(&state.generation_value, expected, if (timeout) |*value| value else null);
     }
@@ -216,7 +257,7 @@ fn waitWindows(state: *WindowsState, expected_generation: Generation, timeout_ms
         } else std.math.maxInt(u32);
         if (@backingInt(SleepConditionVariableSRW(&state.condition, &state.mutex, duration, 0)) == 0) {
             if (GetLastError() == error_timeout) continue;
-            @panic("waiter wait failed");
+            coldFail("waiter wait failed");
         }
     }
     return true;
@@ -229,11 +270,11 @@ pub fn monotonicMs() u64 {
     if (comptime is_windows) return GetTickCount64();
     if (comptime is_linux) {
         var now: std.os.linux.timespec = undefined;
-        if (std.os.linux.clock_gettime(.MONOTONIC, &now) != 0) @panic("monotonic clock unavailable");
+        if (std.os.linux.clock_gettime(.MONOTONIC, &now) != 0) coldFail("monotonic clock unavailable");
         return timespecMillisecondsLinux(now);
     }
     var now: std.c.timespec = undefined;
-    if (clock_gettime(@backingInt(std.c.CLOCK.MONOTONIC), &now) != 0) @panic("monotonic clock unavailable");
+    if (clock_gettime(@backingInt(std.c.CLOCK.MONOTONIC), &now) != 0) coldFail("monotonic clock unavailable");
     return timespecMilliseconds(now);
 }
 
@@ -257,7 +298,7 @@ pub fn sleepMs(milliseconds: u64) void {
             while (true) {
                 const result = std.os.linux.nanosleep(&duration, &interrupted);
                 if (result == 0) break;
-                if (result != linuxError(.INTR)) @panic("thread sleep failed");
+                if (result != linuxError(.INTR)) coldFail("thread sleep failed");
                 duration = interrupted;
             }
             remaining -= chunk;
@@ -270,7 +311,7 @@ pub fn sleepMs(milliseconds: u64) void {
         var duration = millisecondsTimespec(chunk);
         var interrupted: std.c.timespec = undefined;
         while (nanosleep(&duration, &interrupted) != 0) {
-            if (std.c.errno(-1) != .INTR) @panic("thread sleep failed");
+            if (std.c.errno(-1) != .INTR) coldFail("thread sleep failed");
             duration = interrupted;
         }
         remaining -= chunk;
@@ -298,12 +339,12 @@ fn millisecondsTimespecLinux(milliseconds: u64) std.os.linux.timespec {
 }
 
 fn timespecMilliseconds(value: std.c.timespec) u64 {
-    if (value.sec < 0 or value.nsec < 0) @panic("clock returned a negative timestamp");
+    if (value.sec < 0 or value.nsec < 0) coldFail("clock returned a negative timestamp");
     return @as(u64, @intCast(value.sec)) * 1_000 + @as(u64, @intCast(value.nsec)) / 1_000_000;
 }
 
 fn timespecMillisecondsLinux(value: std.os.linux.timespec) u64 {
-    if (value.sec < 0 or value.nsec < 0) @panic("clock returned a negative timestamp");
+    if (value.sec < 0 or value.nsec < 0) coldFail("clock returned a negative timestamp");
     return @as(u64, @intCast(value.sec)) * 1_000 + @as(u64, @intCast(value.nsec)) / 1_000_000;
 }
 
@@ -311,29 +352,36 @@ fn linuxError(err: std.os.linux.E) usize {
     return @bitCast(-@as(isize, @backingInt(err)));
 }
 
+const OsUnfairLock = extern struct {
+    opaque_value: u32 = 0,
+};
+
+extern "c" fn os_unfair_lock_lock(lock: *OsUnfairLock) void;
+extern "c" fn os_unfair_lock_unlock(lock: *OsUnfairLock) void;
+extern "c" fn os_unfair_lock_trylock(lock: *OsUnfairLock) bool;
 extern "c" fn clock_gettime(clock: c_int, now: *std.c.timespec) c_int;
 extern "c" fn nanosleep(duration: *const std.c.timespec, remaining: *std.c.timespec) c_int;
 extern "c" fn pthread_cond_timedwait_relative_np(condition: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t, duration: *const std.c.timespec) c_int;
 
 fn lockPthread(mutex: *std.c.pthread_mutex_t) void {
-    if (@backingInt(std.c.pthread_mutex_lock(mutex)) != 0) @panic("waiter lock failed");
+    if (@backingInt(std.c.pthread_mutex_lock(mutex)) != 0) coldFail("waiter lock failed");
 }
 
 fn unlockPthread(mutex: *std.c.pthread_mutex_t) void {
-    if (@backingInt(std.c.pthread_mutex_unlock(mutex)) != 0) @panic("waiter unlock failed");
+    if (@backingInt(std.c.pthread_mutex_unlock(mutex)) != 0) coldFail("waiter unlock failed");
 }
 
 fn futexWait(sequence: *std.atomic.Value(u32), expected: u32, timeout: ?*const std.os.linux.timespec) void {
     const result = std.os.linux.futex_4arg(sequence, .{ .cmd = .WAIT, .private = true }, expected, timeout);
     switch (std.os.linux.errno(result)) {
         .SUCCESS, .AGAIN, .INTR, .TIMEDOUT => {},
-        else => @panic("waiter futex wait failed"),
+        else => coldFail("waiter futex wait failed"),
     }
 }
 
 fn futexWake(sequence: *std.atomic.Value(u32), count: u32) void {
     const result = std.os.linux.futex_3arg(sequence, .{ .cmd = .WAKE, .private = true }, count);
-    if (std.os.linux.errno(result) != .SUCCESS) @panic("waiter futex wake failed");
+    if (std.os.linux.errno(result) != .SUCCESS) coldFail("waiter futex wake failed");
 }
 
 const windows = std.os.windows;
