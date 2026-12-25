@@ -35,22 +35,26 @@ pub const Notifier = struct {
     /// Thread-safe and allocation-free while the handle and `loop` remain alive (do not call concurrently with `close` or `Loop.destroy`). Multiple notifies before a dispatch coalesce into one callback.
     pub fn notify(self: *Notifier) bool {
         const loop = self.loop orelse return false;
-        loop.events_mutex.lock();
-        defer loop.events_mutex.unlock();
-        switch (self.state) {
-            .closed => return false,
-            .idle => {
-                loop.appendNotifierPendingLocked(self);
-                loop.wakeForEvent();
-            },
-            .pending => {},
-            .ready => {
-                if (!self.again) {
-                    self.again = true;
-                    loop.wakeForEvent();
-                }
-            },
+        var should_wake = false;
+        {
+            loop.events_mutex.lock();
+            defer loop.events_mutex.unlock();
+            switch (self.state) {
+                .closed => return false,
+                .idle => {
+                    loop.appendNotifierPendingLocked(self);
+                    should_wake = true;
+                },
+                .pending => {},
+                .ready => {
+                    if (!self.again) {
+                        self.again = true;
+                        should_wake = true;
+                    }
+                },
+            }
         }
+        if (should_wake) loop.wakeForEvent();
         return true;
     }
 
@@ -115,8 +119,27 @@ pub const Timer = struct {
         if (!self.reserved and !was_in_heap) {
             try loop.ensureTimerCapacityLocked(loop.timer_heap.items.len + loop.unscheduled_reserved_count + 1);
         }
-        const prev_root_deadline: ?u64 = if (loop.timer_heap.items.len != 0) loop.timer_heap.items[0].deadline_ms else null;
-        loop.removeTimerScheduleLocked(self);
+        const has_root = loop.timer_heap.items.len != 0;
+        const prev_root_deadline = if (has_root) loop.timer_heap.items[0].deadline_ms else 0;
+        const should_wake = !has_root or deadline_ms < prev_root_deadline;
+        if (was_in_heap) {
+            const old_deadline = self.deadline_ms;
+            self.deadline_ms = deadline_ms;
+            self.sequence = loop.next_timer_sequence;
+            loop.next_timer_sequence +%= 1;
+            const idx = self.heap_index;
+            if (deadline_ms < old_deadline) {
+                if (idx != 0) loop.siftTimerUpLocked(idx);
+            } else if (loop.timer_heap.items.len > 1) {
+                loop.siftTimerDownLocked(idx);
+                if (deadline_ms == old_deadline and idx != 0 and self.heap_index == idx) {
+                    loop.siftTimerUpLocked(idx);
+                }
+            }
+            if (should_wake) loop.wakeForEvent();
+            return;
+        }
+        if (self.state == .ready) loop.removeTimerReadyLocked(self);
         self.deadline_ms = deadline_ms;
         self.sequence = loop.next_timer_sequence;
         loop.next_timer_sequence +%= 1;
@@ -128,9 +151,7 @@ pub const Timer = struct {
         self.heap_index = loop.timer_heap.items.len;
         loop.timer_heap.appendAssumeCapacity(self);
         loop.siftTimerUpLocked(self.heap_index);
-        if (prev_root_deadline == null or deadline_ms < prev_root_deadline.?) {
-            loop.wakeForEvent();
-        }
+        if (should_wake) loop.wakeForEvent();
     }
 
     /// Schedules a one-shot callback `delay_ms` after `loop.nowMs()`.
@@ -341,23 +362,69 @@ pub const Loop = struct {
     /// Dispatches ready notifiers (before due timers) according to `options`. Call from a single driver thread only; reentrant calls return immediately so newly triggered work waits for a later turn.
     pub fn dispatch(self: *Loop, options: DispatchOptions) void {
         if (self.dispatching_events) return;
-        const prev_driving = if (comptime use_tls_wake_skip) driving_loop else null;
-        if (comptime use_tls_wake_skip) driving_loop = self;
+        const tls_slot = if (comptime use_tls_wake_skip) &driving_loop else {};
+        const prev_driving = if (comptime use_tls_wake_skip) tls_slot.* else null;
+        if (comptime use_tls_wake_skip) {
+            if (prev_driving != self) tls_slot.* = self;
+        }
         defer if (comptime use_tls_wake_skip) {
-            driving_loop = prev_driving;
+            if (prev_driving != self) tls_slot.* = prev_driving;
         };
 
         self.dispatching_events = true;
         defer self.dispatching_events = false;
 
-        const turn_started = self.nowMs();
-        self.events_mutex.lock();
-        self.snapshotEventsLocked(turn_started);
-        self.events_mutex.unlock();
-
+        const need_eager_clock = options.max_ms != null or self.clock_fn != null;
+        var turn_started: u64 = if (need_eager_clock) self.nowMs() else 0;
         var remaining = options.max_callbacks;
-        self.runReadyNotifiers(&remaining, options.max_ms, turn_started);
-        self.runReadyTimers(&remaining, options.max_ms, turn_started);
+
+        self.events_mutex.lock();
+        self.snapshotNotifiersLocked();
+        if (self.timer_heap.items.len != 0) {
+            if (!need_eager_clock) turn_started = sync.monotonicMs();
+            self.snapshotTimersLocked(turn_started);
+        }
+
+        const allow_first = (if (remaining) |left| left != 0 else true) and (if (options.max_ms) |limit| limit != 0 else true);
+        if (!allow_first) {
+            self.events_mutex.unlock();
+            return;
+        }
+
+        var had_more = false;
+        if (self.popNextNotifierLocked()) |item| {
+            had_more = self.notifier_ready_head != null or self.timer_ready_head != null;
+            self.events_mutex.unlock();
+            consumeBudget(&remaining);
+            item.callback(item.ctx, item.handle);
+        } else if (self.popNextTimerLocked()) |item| {
+            had_more = self.timer_ready_head != null;
+            self.events_mutex.unlock();
+            consumeBudget(&remaining);
+            item.callback(item.ctx, item.handle);
+        } else {
+            self.events_mutex.unlock();
+            return;
+        }
+
+        while (had_more) {
+            if (!self.budgetAllows(&remaining, options.max_ms, turn_started)) return;
+            self.events_mutex.lock();
+            if (self.popNextNotifierLocked()) |item| {
+                had_more = self.notifier_ready_head != null or self.timer_ready_head != null;
+                self.events_mutex.unlock();
+                consumeBudget(&remaining);
+                item.callback(item.ctx, item.handle);
+            } else if (self.popNextTimerLocked()) |item| {
+                had_more = self.timer_ready_head != null;
+                self.events_mutex.unlock();
+                consumeBudget(&remaining);
+                item.callback(item.ctx, item.handle);
+            } else {
+                self.events_mutex.unlock();
+                return;
+            }
+        }
     }
 
     /// Reports whether work is immediately ready, scheduled at a future timestamp, or idle.
@@ -383,18 +450,30 @@ pub const Loop = struct {
             const seen = self.wakeGeneration();
             self.dispatch(options.dispatch);
             if (self.isStopRequested()) break;
-            const now = self.nowMs();
-            if (options.deadline_ms) |limit| if (now >= limit) break;
-
-            var timeout: ?u64 = switch (self.nextWake()) {
-                .ready => 0,
-                .at => |deadline| if (deadline <= now) 0 else deadline - now,
-                .idle => null,
-            };
-            if (options.deadline_ms) |limit| {
-                const remaining = if (limit <= now) 0 else limit - now;
-                timeout = if (timeout) |current| @min(current, remaining) else remaining;
+            const next = self.nextWake();
+            if (next == .ready) {
+                if (options.deadline_ms) |limit| {
+                    if (self.nowMs() >= limit) break;
+                }
+                continue;
             }
+            const timeout: ?u64 = blk: {
+                if (options.deadline_ms == null and next == .idle) break :blk null;
+                const now = self.nowMs();
+                if (options.deadline_ms) |limit| {
+                    if (now >= limit) return;
+                }
+                var t: ?u64 = switch (next) {
+                    .ready => unreachable,
+                    .at => |deadline| if (deadline <= now) 0 else deadline - now,
+                    .idle => null,
+                };
+                if (options.deadline_ms) |limit| {
+                    const remaining = if (limit <= now) 0 else limit - now;
+                    t = if (t) |current| @min(current, remaining) else remaining;
+                }
+                break :blk t;
+            };
             if (timeout) |delay| if (delay == 0) continue;
             if (self.clock_fn != null) {
                 _ = self.waitForWake(seen, null);
@@ -555,7 +634,7 @@ pub const Loop = struct {
         }
     }
 
-    fn snapshotEventsLocked(self: *Loop, now_ms: u64) void {
+    fn snapshotNotifiersLocked(self: *Loop) void {
         if (self.notifier_pending_head) |head| {
             if (self.notifier_ready_tail) |tail| tail.queue_next = head else self.notifier_ready_head = head;
             self.notifier_ready_tail = self.notifier_pending_tail;
@@ -564,6 +643,9 @@ pub const Loop = struct {
             var current: ?*Notifier = head;
             while (current) |handle| : (current = handle.queue_next) handle.state = .ready;
         }
+    }
+
+    fn snapshotTimersLocked(self: *Loop, now_ms: u64) void {
         while (self.timer_heap.items.len != 0 and self.timer_heap.items[0].deadline_ms <= now_ms) {
             const timer = self.timer_heap.items[0];
             self.removeTimerHeapLocked(timer);
@@ -574,48 +656,46 @@ pub const Loop = struct {
         }
     }
 
-    fn runReadyNotifiers(self: *Loop, remaining: *?usize, max_ms: ?u64, turn_started: u64) void {
-        while (true) {
-            if (!self.budgetAllows(remaining, max_ms, turn_started)) return;
-            self.events_mutex.lock();
-            const handle = self.notifier_ready_head orelse {
-                self.events_mutex.unlock();
-                return;
-            };
-            self.notifier_ready_head = handle.queue_next;
-            if (self.notifier_ready_head == null) self.notifier_ready_tail = null;
-            handle.queue_next = null;
-            if (handle.again) {
-                handle.again = false;
-                self.appendNotifierPendingLocked(handle);
-            } else {
-                handle.state = .idle;
-            }
-            const callback = handle.callback.?;
-            const ctx = handle.ctx;
-            self.events_mutex.unlock();
-            consumeBudget(remaining);
-            callback(ctx, handle);
+    const PoppedNotifier = struct {
+        handle: *Notifier,
+        callback: *const fn (?*anyopaque, *Notifier) void,
+        ctx: ?*anyopaque,
+    };
+
+    const PoppedTimer = struct {
+        handle: *Timer,
+        callback: *const fn (?*anyopaque, *Timer) void,
+        ctx: ?*anyopaque,
+    };
+
+    fn popNextNotifierLocked(self: *Loop) ?PoppedNotifier {
+        const handle = self.notifier_ready_head orelse return null;
+        self.notifier_ready_head = handle.queue_next;
+        if (self.notifier_ready_head == null) self.notifier_ready_tail = null;
+        handle.queue_next = null;
+        if (handle.again) {
+            handle.again = false;
+            self.appendNotifierPendingLocked(handle);
+        } else {
+            handle.state = .idle;
         }
+        return .{
+            .handle = handle,
+            .callback = handle.callback.?,
+            .ctx = handle.ctx,
+        };
     }
 
-    fn runReadyTimers(self: *Loop, remaining: *?usize, max_ms: ?u64, turn_started: u64) void {
-        while (true) {
-            if (!self.budgetAllows(remaining, max_ms, turn_started)) return;
-            self.events_mutex.lock();
-            const handle = self.timer_ready_head orelse {
-                self.events_mutex.unlock();
-                return;
-            };
-            self.timer_ready_head = handle.ready_next;
-            if (self.timer_ready_head == null) self.timer_ready_tail = null;
-            handle.ready_next = null;
-            handle.state = .idle;
-            const callback = handle.callback.?;
-            const ctx = handle.ctx;
-            self.events_mutex.unlock();
-            consumeBudget(remaining);
-            callback(ctx, handle);
-        }
+    fn popNextTimerLocked(self: *Loop) ?PoppedTimer {
+        const handle = self.timer_ready_head orelse return null;
+        self.timer_ready_head = handle.ready_next;
+        if (self.timer_ready_head == null) self.timer_ready_tail = null;
+        handle.ready_next = null;
+        handle.state = .idle;
+        return .{
+            .handle = handle,
+            .callback = handle.callback.?,
+            .ctx = handle.ctx,
+        };
     }
 };

@@ -94,6 +94,7 @@ const DarwinState = struct {
 // Linux, Android, and OpenHarmony wait directly on the 32-bit futex word so timeouts remain monotonic and 32-bit targets need no 64-bit atomics.
 const FutexState = struct {
     generation_value: std.atomic.Value(u32) = .init(0),
+    waiters: std.atomic.Value(u32) = .init(0),
 };
 
 pub const State = if (is_windows) WindowsState else if (is_linux) FutexState else DarwinState;
@@ -138,8 +139,10 @@ fn wake(state: *State, all: bool) void {
         if (all) WakeAllConditionVariable(&state.condition) else WakeConditionVariable(&state.condition);
         ReleaseSRWLockExclusive(&state.mutex);
     } else if (comptime is_linux) {
-        _ = state.generation_value.fetchAdd(1, .release);
-        futexWake(&state.generation_value, if (all) @intCast(std.math.maxInt(i32)) else 1);
+        _ = state.generation_value.fetchAdd(1, .seq_cst);
+        if (state.waiters.load(.seq_cst) != 0) {
+            futexWake(&state.generation_value, if (all) @intCast(std.math.maxInt(i32)) else 1);
+        }
     } else {
         lockPthread(&state.mutex);
         state.generation_value +%= 1;
@@ -182,7 +185,11 @@ fn waitDarwin(state: *DarwinState, expected_generation: Generation, timeout_ms: 
 fn waitFutex(state: *FutexState, expected_generation: Generation, timeout_ms: ?u64) bool {
     const deadline = if (timeout_ms) |ms| addMilliseconds(monotonicMs(), ms) else null;
     const expected: u32 = @backingInt(expected_generation);
-    while (state.generation_value.load(.acquire) == expected) {
+    if (state.generation_value.load(.acquire) != expected) return true;
+    // Dekker pairing with wake(): increment waiters (seq_cst) before re-checking generation (seq_cst).
+    _ = state.waiters.fetchAdd(1, .seq_cst);
+    defer _ = state.waiters.fetchSub(1, .release);
+    while (state.generation_value.load(.seq_cst) == expected) {
         var timeout: ?std.os.linux.timespec = null;
         if (deadline) |end| {
             const now = monotonicMs();

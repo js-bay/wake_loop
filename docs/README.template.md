@@ -63,7 +63,16 @@ This package exposes two modules from `build.zig`:
 
 ## Benchmarks
 
-See [docs/benchmarks.md](docs/benchmarks.md) for benchmark methodology and reproducible local runs.
+Measured in `ReleaseFast` on Apple M6 (macOS 27.2.1 `arm64`) and Intel Core i7-11700 (Arch Linux `6.18.13 x86_64`), Zig `0.17.0`, median of 5 trials.
+
+| Workload (`ns/op`, lower is faster) | `wake_loop` (ARM64 / x86_64) | `libxev` | `libev` `4.22` | `libuv` `1.53.0` |
+| --- | ---: | ---: | ---: | ---: |
+| `notifier_coalesce_idle` (200K) | 4.01 / 5.77 | 265.94 / 112.32 | **1.38** / 10.71 | 13.18 / **4.90** |
+| `notifier_dispatch` (200K, drive) | **11.31** / **15.91** | 709.65 / 436.26 | 310.40 / 194.33 | 444.40 / 336.57 |
+| `timer_heap_1k_reschedule` (200K) | 16.70 / 26.47 | 19.62* / 3.19* | **8.81** / **11.94** | 39.72 / 51.65 |
+| `cross_thread_ping_pong` (10K rt) | **2,458** / **3,437** | 4,534 / 4,009 | 4,174 / 4,262 | 3,439 / 3,820 |
+
+`wake_loop` acquires `events_mutex` on every `Notifier`/`Timer` call; `libev` and `libuv` timers are single-threaded. \*`libxev` defers timer heap mutations until `loop.run()`. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology, before/after optimization tables, handle sizes, and fairness caveats.
 
 ## Build and verification commands
 
