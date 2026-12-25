@@ -1,0 +1,18 @@
+.{
+    .name = .wake_loop,
+    .version = "0.1.0",
+    .fingerprint = 0x855a0689c15aba27,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "LICENSE",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "docs",
+        "examples",
+        "src",
+        "tools",
+        "platform-test",
+    },
+}

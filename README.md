@@ -1,0 +1,324 @@
+# wake_loop
+
+A small, zero-dependency Zig (`0.17.0+`) library for **host-driven wake loops, coalescing cross-thread notifications, one-shot timers, and native blocking synchronization**.
+
+`wake_loop` is **not** an `io_uring`, `epoll`, or `kqueue` I/O multiplexer (for general async I/O, use `std.Io` or `libxev`). It calls OS blocking primitives directly without initializing `std.Io.Threaded`, making it well suited for embedded C ABI libraries, JS engines, UI frameworks, and mobile SDKs.
+
+Version: `0.1.0`
+
+## Supported platforms
+
+| Platform | `Mutex` | `Waiter` | Clock & sleep | Native dependency |
+| --- | --- | --- | --- | --- |
+| Linux, Android | `pthread_mutex_t` | `FUTEX_WAIT` / `FUTEX_WAKE` | Linux syscalls | `libc` + kernel |
+| OpenHarmony | SDK `pthread_mutex_t` (`-Dohos-sysroot`) | `FUTEX_WAIT` / `FUTEX_WAKE` | Linux syscalls | SDK headers, `libc`, kernel |
+| macOS, iOS | `pthread_mutex_t` | `pthread_cond_timedwait_relative_np` | `clock_gettime`, `nanosleep` | `libc` |
+| Windows | `SRWLOCK` | `SRWLOCK` + `CONDITION_VARIABLE` | `GetTickCount64`, `Sleep` | `kernel32` |
+
+Non-multithreaded targets such as `wasm32-wasi` and `freestanding` are rejected at compile time with a clear error message.
+
+## Modules
+
+This package exposes two modules from `build.zig`:
+
+- `wake_loop` — full API (`Loop`, `Notifier`, `Timer`, and all `wake_native` primitives).
+- `wake_native` — low-level `Mutex`, `Condition`, `Waiter`, `Generation`, `monotonicMs`, and `sleepMs` with no loop types.
+
+## Top-level API
+
+| Name | Signature | Summary |
+| --- | --- | --- |
+| `Loop` | `struct` | Host-driven event loop owning timers, pending notifiers, clock, and waiter |
+| `Notifier` | `struct` | Allocation-free cross-thread coalescing notification handle |
+| `Timer` | `struct` | One-shot timer stored in the loop's shared min-heap |
+| `Waiter` | `struct` | Generation-counted native wait primitive (futex / Darwin cond / Win32 SRW) |
+| `Generation` | `enum(u32)` | Opaque wrapping equality-only generation token |
+| `Mutex` | `type` | Native blocking mutex (pthread / SRWLOCK / OpenHarmony SDK pthread) |
+| `Condition` | `struct` | Condition variable built on `Waiter` and `Mutex` |
+| `monotonicMs` | `fn () u64` | Monotonic millisecond timestamp matching the default `Loop.nowMs` |
+| `sleepMs` | `fn (milliseconds: u64) void` | Sleeps the calling thread for at least `milliseconds` |
+
+
+## `Loop` API
+
+| Name | Signature | Summary |
+| --- | --- | --- |
+| `NextWake` | `union(enum)` | Result of `nextWake()`: `.ready`, `.at: u64`, or `.idle` |
+| `DispatchOptions` | `struct` | Optional callback count (`max_callbacks`) and time (`max_ms`) budgets |
+| `RunOptions` | `struct` | Optional `deadline_ms` and `dispatch` budgets for blocking `run()` |
+| `create` | `fn (allocator) error{OutOfMemory}!*Loop` | Allocates a new `Loop` instance |
+| `destroy` | `fn (self: *Loop) void` | Detaches handles and frees the loop (must be idle, not inside a callback) |
+| `setClock` | `fn (self: *Loop, ctx, now) void` | Installs or clears a custom monotonic clock |
+| `nowMs` | `fn (self: *const Loop) u64` | Reads the active clock in milliseconds |
+| `enterDrive` | `fn (self: *Loop) bool` | Marks this thread as driving the loop for an external wait loop |
+| `leaveDrive` | `fn (self: *Loop) void` | Ends a drive session opened by `enterDrive` |
+| `requestStop` | `fn (self: *Loop) void` | Thread-safe stop request for `run()`; always wakes waiters |
+| `wake` | `fn (self: *Loop) void` | Signals the loop waiter |
+| `wakeGeneration` | `fn (self: *Loop) Generation` | Snapshots the current waiter generation before checking predicates |
+| `waitForWake` | `fn (self: *Loop, seen: Generation, timeout_ms: ?u64) bool` | Waits for a wake generation change or timeout |
+| `dispatch` | `fn (self: *Loop, options: DispatchOptions) void` | Dispatches ready notifiers (before due timers) within budgets |
+| `nextWake` | `fn (self: *Loop) NextWake` | Returns `.ready`, `.at`, or `.idle` |
+| `run` | `fn (self: *Loop, options: RunOptions) error{AlreadyRunning}!void` | Blocks until `requestStop()` or `deadline_ms` |
+
+
+## Examples
+
+### One-shot timer (`examples/timer_basic.zig`)
+
+```zig
+const std = @import("std");
+const wake_loop = @import("wake_loop");
+
+const State = struct {
+    loop: *wake_loop.Loop,
+    fired: bool = false,
+
+    fn onTimer(ctx: ?*anyopaque, _: *wake_loop.Timer) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.fired = true;
+        self.loop.requestStop();
+    }
+};
+
+pub fn main() !void {
+    const loop = try wake_loop.Loop.create(std.heap.page_allocator);
+    defer loop.destroy();
+
+    var state: State = .{ .loop = loop };
+    var timer: wake_loop.Timer = .{};
+    timer.open(loop, &state, State.onTimer);
+    defer timer.close();
+
+    try timer.startAfter(10);
+    try loop.run(.{ .deadline_ms = loop.nowMs() + 5_000 });
+}
+
+test "example: timer_basic" {
+    const loop = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop.destroy();
+
+    var state: State = .{ .loop = loop };
+    var timer: wake_loop.Timer = .{};
+    timer.open(loop, &state, State.onTimer);
+    defer timer.close();
+
+    try timer.startAfter(5);
+    try loop.run(.{ .deadline_ms = loop.nowMs() + 5_000 });
+    try std.testing.expect(state.fired);
+}
+```
+
+
+### Cross-thread coalescing notification (`examples/cross_thread_notify.zig`)
+
+```zig
+const std = @import("std");
+const wake_loop = @import("wake_loop");
+
+const State = struct {
+    loop: *wake_loop.Loop,
+    calls: usize = 0,
+
+    fn onNotify(ctx: ?*anyopaque, _: *wake_loop.Notifier) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.loop.requestStop();
+    }
+};
+
+pub fn main() !void {
+    const loop = try wake_loop.Loop.create(std.heap.page_allocator);
+    defer loop.destroy();
+
+    var state: State = .{ .loop = loop };
+    var notifier: wake_loop.Notifier = .{};
+    notifier.open(loop, &state, State.onNotify);
+    defer notifier.close();
+
+    var worker = try std.Thread.spawn(.{}, struct {
+        fn run(n: *wake_loop.Notifier) void {
+            _ = n.notify();
+            _ = n.notify();
+        }
+    }.run, .{&notifier});
+    defer worker.join();
+
+    try loop.run(.{ .deadline_ms = loop.nowMs() + 5_000 });
+}
+
+test "example: cross_thread_notify" {
+    const loop = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop.destroy();
+
+    var state: State = .{ .loop = loop };
+    var notifier: wake_loop.Notifier = .{};
+    notifier.open(loop, &state, State.onNotify);
+    defer notifier.close();
+
+    var worker = try std.Thread.spawn(.{}, struct {
+        fn run(n: *wake_loop.Notifier) void {
+            _ = n.notify();
+            _ = n.notify();
+        }
+    }.run, .{&notifier});
+    defer worker.join();
+
+    try loop.run(.{ .deadline_ms = loop.nowMs() + 5_000 });
+    try std.testing.expect(state.calls >= 1);
+}
+```
+
+
+### Host-driven dispatch with virtual clock (`examples/host_drive.zig`)
+
+```zig
+const std = @import("std");
+const wake_loop = @import("wake_loop");
+
+const Clock = struct {
+    now_ms: u64 = 100,
+
+    fn read(ctx: ?*anyopaque) u64 {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        return self.now_ms;
+    }
+};
+
+const Counter = struct {
+    fires: usize = 0,
+
+    fn onTimer(ctx: ?*anyopaque, _: *wake_loop.Timer) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.fires += 1;
+    }
+};
+
+pub fn main() !void {
+    const loop = try wake_loop.Loop.create(std.heap.page_allocator);
+    defer loop.destroy();
+
+    var clock: Clock = .{};
+    loop.setClock(&clock, Clock.read);
+
+    var counter: Counter = .{};
+    var timer: wake_loop.Timer = .{};
+    timer.open(loop, &counter, Counter.onTimer);
+    defer timer.close();
+
+    try timer.startAfter(50);
+    clock.now_ms = 150;
+    loop.dispatch(.{ .max_callbacks = 1 });
+}
+
+test "example: host_drive" {
+    const loop = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop.destroy();
+
+    var clock: Clock = .{};
+    loop.setClock(&clock, Clock.read);
+
+    var counter: Counter = .{};
+    var timer: wake_loop.Timer = .{};
+    timer.open(loop, &counter, Counter.onTimer);
+    defer timer.close();
+
+    try timer.startAfter(50);
+    try std.testing.expectEqual(wake_loop.Loop.NextWake{ .at = 150 }, loop.nextWake());
+
+    clock.now_ms = 149;
+    loop.dispatch(.{});
+    try std.testing.expectEqual(@as(usize, 0), counter.fires);
+
+    clock.now_ms = 150;
+    loop.dispatch(.{ .max_callbacks = 1 });
+    try std.testing.expectEqual(@as(usize, 1), counter.fires);
+    try std.testing.expectEqual(wake_loop.Loop.NextWake.idle, loop.nextWake());
+}
+```
+
+
+### Standalone `Mutex` and `Condition` (`examples/sync_waiter.zig`)
+
+```zig
+const std = @import("std");
+const wake_loop = @import("wake_loop");
+
+pub fn main() !void {
+    var mutex: wake_loop.Mutex = .{};
+    defer mutex.deinit();
+    var cond: wake_loop.Condition = .init;
+    defer cond.deinit();
+
+    var ready = false;
+    var worker = try std.Thread.spawn(.{}, struct {
+        fn run(m: *wake_loop.Mutex, c: *wake_loop.Condition, flag: *bool) void {
+            m.lock();
+            flag.* = true;
+            c.signal();
+            m.unlock();
+        }
+    }.run, .{ &mutex, &cond, &ready });
+    defer worker.join();
+
+    mutex.lock();
+    defer mutex.unlock();
+    while (!ready) cond.wait(&mutex);
+}
+
+test "example: sync_waiter" {
+    var mutex: wake_loop.Mutex = .{};
+    defer mutex.deinit();
+    var cond: wake_loop.Condition = .init;
+    defer cond.deinit();
+
+    var ready = false;
+    var worker = try std.Thread.spawn(.{}, struct {
+        fn run(m: *wake_loop.Mutex, c: *wake_loop.Condition, flag: *bool) void {
+            m.lock();
+            flag.* = true;
+            c.signal();
+            m.unlock();
+        }
+    }.run, .{ &mutex, &cond, &ready });
+    defer worker.join();
+
+    mutex.lock();
+    defer mutex.unlock();
+    while (!ready) {
+        try std.testing.expectEqual(wake_loop.Condition.WaitResult.notified, cond.waitTimeout(&mutex, 5_000));
+    }
+    try std.testing.expect(ready);
+}
+```
+
+
+## Ownership and lifetime rules
+
+- Construct `Mutex`, `Waiter`, `Condition`, `Notifier`, and `Timer` at their final stable address; never copy after opening or first use.
+- Call `Notifier.open` / `Timer.open` only on a closed handle (debug builds assert `state == .closed`).
+- Stop and join all sending threads before calling `Notifier.close` or `Loop.destroy`.
+- Call `Loop.destroy` only while the loop is idle and never from inside a callback.
+- `Waiter.Generation` is a wrapping 32-bit opaque token on every platform; compare only for equality (`==` / `!=`).
+- `Loop.requestStop()` affects `run()` only and always wakes waiters; `dispatch()` does not abort on `.stopped`, so external host drivers cannot stall on queued ready work.
+- Under a custom clock (`setClock`), `run()` parks on external wakes rather than sleeping virtual delays as real wall time.
+- Clock semantics differ across operating systems: Darwin `CLOCK_MONOTONIC` and Windows `GetTickCount64` (10–16 ms resolution) advance during system sleep; Linux `CLOCK_MONOTONIC` pauses during suspend.
+
+## Benchmarks
+
+See [docs/benchmarks.md](docs/benchmarks.md) for benchmark methodology and reproducible local runs.
+
+## Build and verification commands
+
+| Command | Purpose |
+| --- | --- |
+| `zig build test-fmt` | Check formatting of Zig sources, examples, tools, and manifests |
+| `zig build check-docs` | Verify README.md matches template, examples, and API reflection |
+| `zig build docs` | Regenerate README.md from docs/README.template.md, src/root.zig, and examples/*.zig |
+| `zig build test --summary all` | Run unit, contract, example, and host docgen tests |
+| `zig build test -Doptimize=ReleaseSafe --summary all` | Run test suite under ReleaseSafe |
+| `zig build test -Dtsan=true --summary all` | Run test suite under ThreadSanitizer |
+| `zig build fuzz --summary all` | Run randomized state-machine fuzz tests |
+| `zig build bench` | Run wake_loop microbenchmark |
+| `zig build stress -Doptimize=ReleaseFast` | Build and run native synchronization stress executable |
+| `zig build check-tests -Dtarget=<target>` | Compile tests, benchmarks, and examples for a supported target |
+

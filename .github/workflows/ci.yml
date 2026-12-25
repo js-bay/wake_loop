@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test-fmt
+      - run: zig build check-docs
+      - run: zig build test --summary all
+      - run: zig build test -Doptimize=ReleaseSafe --summary all
+      - run: zig build stress -Doptimize=ReleaseFast
+
+  tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build test -Dtsan=true --summary all
+      - run: zig build stress -Dtsan=true
+
+  cross-compile:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86-linux-musl
+          - arm-linux-musleabihf
+          - x86-windows-gnu
+          - x86_64-windows-gnu
+          - s390x-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build check-tests -Dtarget=${{ matrix.target }}
