@@ -70,7 +70,7 @@ This package exposes two modules from `build.zig`:
 
 - Construct `Mutex`, `Waiter`, `Condition`, `Notifier`, and `Timer` at their final stable address; never copy after opening or first use.
 - Call `Notifier.open` / `Timer.open` only on a closed handle (debug builds assert `state == .closed`).
-- Stop and join all sending threads before calling `Notifier.close` or `Loop.destroy`.
+- Stop and join all threads calling `Notifier` or `Timer` methods before calling `close` or `Loop.destroy`.
 - Call `Loop.destroy` only while the loop is idle and never from inside a callback.
 - `Generation` is a wrapping 32-bit opaque token on every platform; compare only for equality (`==` / `!=`).
 - `Loop.requestStop()` affects `run()` only and always wakes waiters; `dispatch()` does not abort on `.stopped`, so external host drivers cannot stall on queued ready work.

@@ -18,7 +18,7 @@ const top_level_docs = [_]DocRow{
     .{ .name = "Timer", .signature = "struct", .summary = "One-shot timer stored in the loop's shared min-heap" },
     .{ .name = "Waiter", .signature = "struct", .summary = "Generation-counted native wait primitive (futex / Darwin cond / Win32 SRW)" },
     .{ .name = "Generation", .signature = "enum(u32)", .summary = "Opaque wrapping equality-only generation token" },
-    .{ .name = "Mutex", .signature = "type", .summary = "Native blocking mutex (pthread / SRWLOCK / OpenHarmony SDK pthread)" },
+    .{ .name = "Mutex", .signature = "type", .summary = "Native blocking mutex (os_unfair_lock / pthread / SRWLOCK / OpenHarmony SDK pthread)" },
     .{ .name = "Condition", .signature = "struct", .summary = "Condition variable built on `Waiter` and `Mutex`" },
     .{ .name = "monotonicMs", .signature = "fn () u64", .summary = "Monotonic millisecond timestamp matching the default `Loop.nowMs`" },
     .{ .name = "sleepMs", .signature = "fn (milliseconds: u64) void", .summary = "Sleeps the calling thread for at least `milliseconds`" },
@@ -137,8 +137,23 @@ fn renderBuildSteps(writer: anytype) !void {
     }
 }
 
+fn stripCr(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    var first = true;
+    while (lines.next()) |raw_line| {
+        if (!first) try out.writer.writeByte('\n');
+        first = false;
+        try out.writer.writeAll(std.mem.trimEnd(u8, raw_line, "\r"));
+    }
+    return try out.toOwnedSlice();
+}
+
 fn renderExample(io: std.Io, allocator: std.mem.Allocator, writer: anytype, rel_path: []const u8) !void {
-    const src = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(64 * 1024));
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, rel_path, allocator, .limited(64 * 1024));
+    defer allocator.free(raw);
+    const src = try stripCr(allocator, raw);
     defer allocator.free(src);
     try writer.print("```zig\n{s}", .{src});
     if (src.len == 0 or src[src.len - 1] != '\n') try writer.writeByte('\n');
@@ -155,7 +170,8 @@ fn generateReadme(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
 
     var lines = std.mem.splitScalar(u8, template, '\n');
     var first = true;
-    while (lines.next()) |line| {
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (!first) try w.writeByte('\n');
         first = false;
         if (std.mem.eql(u8, line, "{{TOP_LEVEL_API}}")) {
@@ -197,10 +213,11 @@ pub fn main(init: std.process.Init) !void {
 
     const generated = try generateReadme(init.io, allocator);
     if (check_only) {
-        const existing = std.Io.Dir.cwd().readFileAlloc(init.io, "README.md", allocator, .limited(512 * 1024)) catch {
+        const existing_raw = std.Io.Dir.cwd().readFileAlloc(init.io, "README.md", allocator, .limited(512 * 1024)) catch {
             std.debug.print("README.md is missing; run `zig build docs`\n", .{});
             return error.ReadmeOutOfDate;
         };
+        const existing = try stripCr(allocator, existing_raw);
         if (!std.mem.eql(u8, existing, generated)) {
             std.debug.print("README.md is out of date; run `zig build docs`\n", .{});
             return error.ReadmeOutOfDate;

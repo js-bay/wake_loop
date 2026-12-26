@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   native:
     name: Native (${{ matrix.os }})
@@ -74,7 +77,7 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             archive_win="$(cygpath -w "$archive")"
             dest_win="$(cygpath -w "$dest")"
-            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$archive_win' -DestinationPath '$dest_win' -Force"
+            ARCHIVE_WIN="$archive_win" DEST_WIN="$dest_win" powershell.exe -NoProfile -Command 'Expand-Archive -LiteralPath $env:ARCHIVE_WIN -DestinationPath $env:DEST_WIN -Force'
           else
             tar -xJf "$archive" -C "$dest"
           fi
@@ -137,7 +140,10 @@ jobs:
           archive="${RUNNER_TEMP}/zig-0.17.0.tar.xz"
           curl -fsSL "$url" -o "$archive"
           got="$(sha256sum < "$archive" | awk '{print $1}')"
-          [[ "$got" == "$expect" ]]
+          if [[ "$got" != "$expect" ]]; then
+            echo "sha256 mismatch: ${got} != ${expect}"
+            exit 1
+          fi
           dest="${RUNNER_TEMP}/zig-0.17.0"
           rm -rf "$dest"
           mkdir -p "$dest"
@@ -172,6 +178,9 @@ jobs:
           - target: s390x-linux-musl
             qemu: qemu-s390x-static
             optimize: Debug
+          - target: s390x-linux-musl
+            qemu: qemu-s390x-static
+            optimize: ReleaseFast
     steps:
       - uses: actions/checkout@v4
 
@@ -184,7 +193,10 @@ jobs:
           archive="${RUNNER_TEMP}/zig-0.17.0.tar.xz"
           curl -fsSL "$url" -o "$archive"
           got="$(sha256sum < "$archive" | awk '{print $1}')"
-          [[ "$got" == "$expect" ]]
+          if [[ "$got" != "$expect" ]]; then
+            echo "sha256 mismatch: ${got} != ${expect}"
+            exit 1
+          fi
           dest="${RUNNER_TEMP}/zig-0.17.0"
           rm -rf "$dest"
           mkdir -p "$dest"

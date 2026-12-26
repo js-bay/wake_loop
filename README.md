@@ -33,7 +33,7 @@ This package exposes two modules from `build.zig`:
 | `Timer` | `struct` | One-shot timer stored in the loop's shared min-heap |
 | `Waiter` | `struct` | Generation-counted native wait primitive (futex / Darwin cond / Win32 SRW) |
 | `Generation` | `enum(u32)` | Opaque wrapping equality-only generation token |
-| `Mutex` | `type` | Native blocking mutex (pthread / SRWLOCK / OpenHarmony SDK pthread) |
+| `Mutex` | `type` | Native blocking mutex (os_unfair_lock / pthread / SRWLOCK / OpenHarmony SDK pthread) |
 | `Condition` | `struct` | Condition variable built on `Waiter` and `Mutex` |
 | `monotonicMs` | `fn () u64` | Monotonic millisecond timestamp matching the default `Loop.nowMs` |
 | `sleepMs` | `fn (milliseconds: u64) void` | Sleeps the calling thread for at least `milliseconds` |
@@ -346,7 +346,7 @@ test "example: sync_waiter" {
 
 - Construct `Mutex`, `Waiter`, `Condition`, `Notifier`, and `Timer` at their final stable address; never copy after opening or first use.
 - Call `Notifier.open` / `Timer.open` only on a closed handle (debug builds assert `state == .closed`).
-- Stop and join all sending threads before calling `Notifier.close` or `Loop.destroy`.
+- Stop and join all threads calling `Notifier` or `Timer` methods before calling `close` or `Loop.destroy`.
 - Call `Loop.destroy` only while the loop is idle and never from inside a callback.
 - `Generation` is a wrapping 32-bit opaque token on every platform; compare only for equality (`==` / `!=`).
 - `Loop.requestStop()` affects `run()` only and always wakes waiters; `dispatch()` does not abort on `.stopped`, so external host drivers cannot stall on queued ready work.
@@ -382,5 +382,5 @@ Measured in `ReleaseFast` on Apple M6 (macOS 27.2.1 `arm64`) and Intel Core i7-1
 | `zig build bench` | Run wake_loop microbenchmark |
 | `zig build stress -Doptimize=ReleaseFast` | Build and run native synchronization stress executable |
 | `zig build build-tests -Dtarget=<target>` | Build test and fuzz executables without running them |
-| `zig build check-tests -Dtarget=<target>` | Compile tests, benchmarks, and examples for a supported target |
+| `zig build check-tests -Dtarget=<target>` | Compile tests, fuzz, bench, stress, and examples for a supported target |
 

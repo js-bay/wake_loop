@@ -19,7 +19,7 @@ const doc_build_steps = [_][]const u8{
     "zig build bench\tRun wake_loop microbenchmark",
     "zig build stress -Doptimize=ReleaseFast\tBuild and run native synchronization stress executable",
     "zig build build-tests -Dtarget=<target>\tBuild test and fuzz executables without running them",
-    "zig build check-tests -Dtarget=<target>\tCompile tests, benchmarks, and examples for a supported target",
+    "zig build check-tests -Dtarget=<target>\tCompile tests, fuzz, bench, stress, and examples for a supported target",
 };
 
 fn addOhosMutexIncludes(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, sysroot: []const u8) void {
@@ -176,9 +176,10 @@ pub fn build(b: *std.Build) void {
         build_stress_step.dependOn(&stress_exe.step);
     }
 
+    const exe_ext = if (target.result.os.tag == .windows) ".exe" else "";
     const build_tests_step = b.step("build-tests", "Build test and fuzz executables without running them");
-    build_tests_step.dependOn(&b.addInstallArtifact(tests, .{ .dest_sub_path = "test" }).step);
-    build_tests_step.dependOn(&b.addInstallArtifact(fuzz_tests, .{ .dest_sub_path = "fuzz_test" }).step);
+    build_tests_step.dependOn(&b.addInstallArtifact(tests, .{ .dest_sub_path = b.fmt("test{s}", .{exe_ext}) }).step);
+    build_tests_step.dependOn(&b.addInstallArtifact(fuzz_tests, .{ .dest_sub_path = b.fmt("fuzz_test{s}", .{exe_ext}) }).step);
 
     const check_tests_step = b.step("check-tests", "Compile tests, fuzz, bench, stress, and examples for the selected -Dtarget");
     check_tests_step.dependOn(&tests.step);
@@ -223,17 +224,18 @@ pub fn build(b: *std.Build) void {
     doc_opts.addOption([]const []const u8, "build_steps", &doc_build_steps);
     const build_meta = doc_opts.createModule();
 
+    const host_needs_libc = b.graph.host.result.os.tag != .windows;
     const host_wake_native = b.createModule(.{
         .root_source_file = b.path("src/sync.zig"),
         .target = b.graph.host,
         .optimize = .Debug,
-        .link_libc = true,
+        .link_libc = host_needs_libc,
     });
     const host_wake_loop = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = b.graph.host,
         .optimize = .Debug,
-        .link_libc = true,
+        .link_libc = host_needs_libc,
         .imports = &.{.{ .name = "wake_native", .module = host_wake_native }},
     });
     const docgen_exe = b.addExecutable(.{

@@ -113,7 +113,7 @@ const WindowsState = struct {
     generation_value: u32 = 0,
 };
 
-// Atomic generation + Dekker waiter count skips pthread_mutex/pthread_cond_signal when no thread is sleeping.
+// Atomic generation + Dekker waiter count skips pthread_mutex/pthread_cond_broadcast when no thread is sleeping.
 const DarwinState = struct {
     mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     condition: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
@@ -166,13 +166,15 @@ fn wake(state: *State, all: bool) void {
     } else if (comptime is_linux) {
         _ = state.generation_value.fetchAdd(1, .seq_cst);
         if (state.waiters.load(.seq_cst) != 0) {
-            futexWake(&state.generation_value, if (all) @intCast(std.math.maxInt(i32)) else 1);
+            // Wake all waiters so a newer-generation waiter cannot consume the only wake and strand an older-generation waiter.
+            futexWake(&state.generation_value, @intCast(std.math.maxInt(i32)));
         }
     } else {
         _ = state.generation_value.fetchAdd(1, .seq_cst);
         if (state.waiters.load(.seq_cst) != 0) {
+            // Broadcast so a newer-generation waiter cannot consume the only signal and strand an older-generation waiter.
             lockPthread(&state.mutex);
-            const result = if (all) std.c.pthread_cond_broadcast(&state.condition) else std.c.pthread_cond_signal(&state.condition);
+            const result = std.c.pthread_cond_broadcast(&state.condition);
             unlockPthread(&state.mutex);
             if (@backingInt(result) != 0) coldFail("waiter wake failed");
         }
@@ -190,26 +192,23 @@ const max_wait_chunk_ms: u64 = std.math.maxInt(u32) - 1;
 fn waitDarwin(state: *DarwinState, expected_generation: Generation, timeout_ms: ?u64) bool {
     const expected: u32 = @backingInt(expected_generation);
     if (state.generation_value.load(.acquire) != expected) return true;
-    const initial_now = if (timeout_ms != null) monotonicMs() else 0;
-    const deadline = if (timeout_ms) |ms| addMilliseconds(initial_now, ms) else null;
+    if (timeout_ms) |ms| if (ms == 0) return false;
+    const deadline = if (timeout_ms) |ms| addMilliseconds(monotonicMs(), ms) else null;
     const timed_out: c_int = @intCast(@backingInt(std.posix.E.TIMEDOUT));
     lockPthread(&state.mutex);
     defer unlockPthread(&state.mutex);
     // Dekker pairing with wake(): increment waiters (seq_cst) before re-checking generation (seq_cst).
     _ = state.waiters.fetchAdd(1, .seq_cst);
     defer _ = state.waiters.fetchSub(1, .release);
-    var have_now = timeout_ms != null;
-    var cached_now = initial_now;
     while (state.generation_value.load(.seq_cst) == expected) {
         if (deadline) |end| {
-            const now = if (have_now) cached_now else monotonicMs();
-            have_now = false;
+            // Re-read the clock after acquiring state.mutex so time spent contending on the lock counts against timeout_ms.
+            const now = monotonicMs();
             if (now >= end) return false;
             const chunk = @min(end - now, max_wait_chunk_ms);
             var relative = millisecondsTimespec(chunk);
             const result = pthread_cond_timedwait_relative_np(&state.condition, &state.mutex, &relative);
             if (result != 0 and result != timed_out) coldFail("waiter wait failed");
-            cached_now = 0;
         } else {
             const result = std.c.pthread_cond_wait(&state.condition, &state.mutex);
             if (@backingInt(result) != 0) coldFail("waiter wait failed");
@@ -221,6 +220,7 @@ fn waitDarwin(state: *DarwinState, expected_generation: Generation, timeout_ms: 
 fn waitFutex(state: *FutexState, expected_generation: Generation, timeout_ms: ?u64) bool {
     const expected: u32 = @backingInt(expected_generation);
     if (state.generation_value.load(.acquire) != expected) return true;
+    if (timeout_ms) |ms| if (ms == 0) return false;
     const initial_now = if (timeout_ms != null) monotonicMs() else 0;
     const deadline = if (timeout_ms) |ms| addMilliseconds(initial_now, ms) else null;
     // Dekker pairing with wake(): increment waiters (seq_cst) before re-checking generation (seq_cst).

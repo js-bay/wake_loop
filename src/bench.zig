@@ -1,6 +1,6 @@
 //! Microbenchmarks for `wake_loop` hot paths with contrast baselines.
 //!
-//! `wake_delta` tracks `Waiter.generation` growth (equivalent to OS wake signals).
+//! `wake_delta` tracks `Waiter.generation` increments (not OS wake syscalls when no waiter is sleeping).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -272,7 +272,7 @@ pub fn main() !void {
         printRow("waiter_generation", ops_count, medianNs(&samples), 0);
     }
 
-    // 8. Waiter.signal() with no sleeping waiters (baseline cost of OS wake).
+    // 8. Waiter.signal() userspace fast path with no sleeping waiters.
     {
         var samples: [trial_count]u64 = undefined;
         var last_wake: u32 = 0;

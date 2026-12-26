@@ -190,6 +190,7 @@ test "timer startAt OOM preserves existing schedule" {
 
     // Fill the current heap capacity so the next startAt forces a reallocation.
     const cap = loop.timer_heap.capacity;
+    try std.testing.expectEqual(@as(usize, 8), cap);
     const extra = try std.testing.allocator.alloc(wake_loop.Timer, cap);
     defer std.testing.allocator.free(extra);
     @memset(extra, .{});
@@ -211,6 +212,151 @@ test "timer startAt OOM preserves existing schedule" {
     try std.testing.expect(!extra[idx].isActive());
     try std.testing.expectEqual(@as(?u64, 50), t1.deadlineMs());
     try std.testing.expectEqual(wake_loop.Loop.NextWake{ .at = 50 }, loop.nextWake());
+
+    // After allowing the growth, capacity must double cleanly to 16 (not triple).
+    failing.fail_index = std.math.maxInt(usize);
+    try extra[idx].startAt(10);
+    try std.testing.expectEqual(@as(usize, 16), loop.timer_heap.capacity);
+}
+
+test "nested enterDrive and leaveDrive across two loops preserve TLS owner" {
+    const loop_a = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop_a.destroy();
+    const loop_b = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop_b.destroy();
+
+    try std.testing.expect(loop_a.enterDrive());
+    defer loop_a.leaveDrive();
+
+    try std.testing.expect(loop_b.enterDrive());
+    loop_b.leaveDrive();
+
+    // loop_a must still be the active driving loop (on targets with TLS wake-skip enabled).
+    var n: wake_loop.Notifier = .{};
+    const noop = struct {
+        fn fire(_: ?*anyopaque, _: *wake_loop.Notifier) void {}
+    }.fire;
+    n.open(loop_a, null, noop);
+    defer n.close();
+    const before = loop_a.wakeGeneration();
+    try std.testing.expect(n.notify());
+    if (@import("builtin").abi != .android) {
+        try std.testing.expectEqual(before, loop_a.wakeGeneration());
+    }
+    loop_a.dispatch(.{});
+}
+
+test "dispatch skips first callback when max_ms is already exhausted" {
+    const loop = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop.destroy();
+
+    const Clock = struct {
+        now: u64 = 100,
+        calls: usize = 0,
+        fn read(ctx: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            // First read (turn_started) returns 100; subsequent read advances past max_ms=1.
+            if (self.calls >= 2) self.now = 105;
+            return self.now;
+        }
+    };
+    const Counter = struct {
+        fires: usize = 0,
+        fn onNotify(ctx: ?*anyopaque, _: *wake_loop.Notifier) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.fires += 1;
+        }
+    };
+    var clock: Clock = .{};
+    loop.setClock(&clock, Clock.read);
+    var counter: Counter = .{};
+    var n: wake_loop.Notifier = .{};
+    n.open(loop, &counter, Counter.onNotify);
+    defer n.close();
+
+    try std.testing.expect(n.notify());
+    loop.dispatch(.{ .max_ms = 1 });
+    try std.testing.expectEqual(@as(usize, 0), counter.fires);
+    try std.testing.expectEqual(wake_loop.Loop.NextWake.ready, loop.nextWake());
+}
+
+test "run makes forward progress even when custom clock ticks past max_ms before first callback" {
+    const loop = try wake_loop.Loop.create(std.testing.allocator);
+    defer loop.destroy();
+
+    const Clock = struct {
+        now: u64 = 100,
+        fn read(ctx: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const cur = self.now;
+            self.now += 1;
+            return cur;
+        }
+    };
+    const Stopper = struct {
+        loop: *wake_loop.Loop,
+        fires: usize = 0,
+        fn onNotify(ctx: ?*anyopaque, _: *wake_loop.Notifier) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.fires += 1;
+            self.loop.requestStop();
+        }
+    };
+    var clock: Clock = .{};
+    loop.setClock(&clock, Clock.read);
+    var stopper: Stopper = .{ .loop = loop };
+    var n: wake_loop.Notifier = .{};
+    n.open(loop, &stopper, Stopper.onNotify);
+    defer n.close();
+
+    try std.testing.expect(n.notify());
+    try loop.run(.{ .dispatch = .{ .max_ms = 1 } });
+    try std.testing.expectEqual(@as(usize, 1), stopper.fires);
+}
+
+test "waiter signal with concurrent newer-generation waiter wakes older waiter" {
+    var waiter: wake_loop.Waiter = .init;
+    defer waiter.deinit();
+
+    const gen0 = waiter.generation();
+    const Shared = struct {
+        waiter: *wake_loop.Waiter,
+        gen_old: wake_loop.Generation,
+        gen_new: wake_loop.Generation = @fromBackingInt(0),
+        a_entered: std.atomic.Value(bool) = .init(false),
+        a_woke_by_gen: std.atomic.Value(bool) = .init(false),
+        b_entered: std.atomic.Value(bool) = .init(false),
+        fn waiterA(self: *@This()) void {
+            self.a_entered.store(true, .release);
+            self.a_woke_by_gen.store(self.waiter.waitUntilChange(self.gen_old, 2_000), .release);
+        }
+        fn waiterB(self: *@This()) void {
+            self.b_entered.store(true, .release);
+            _ = self.waiter.waitUntilChange(self.gen_new, 200);
+        }
+    };
+    var shared: Shared = .{ .waiter = &waiter, .gen_old = gen0 };
+    const ta = try std.Thread.spawn(.{}, Shared.waiterA, .{&shared});
+    errdefer {
+        waiter.broadcast();
+        ta.join();
+    }
+    while (!shared.a_entered.load(.acquire)) std.Thread.yield() catch {};
+    wake_loop.sleepMs(5);
+
+    // Advance generation while A is sleeping on gen0, then enqueue B on gen1 before waking.
+    waiter.signal();
+    shared.gen_new = waiter.generation();
+    try std.testing.expect(gen0 != shared.gen_new);
+
+    const tb = try std.Thread.spawn(.{}, Shared.waiterB, .{&shared});
+    while (!shared.b_entered.load(.acquire)) std.Thread.yield() catch {};
+    wake_loop.sleepMs(5);
+    waiter.signal();
+    ta.join();
+    tb.join();
+    try std.testing.expect(shared.a_woke_by_gen.load(.acquire));
 }
 
 test "run rejects zero budgets and reentrant run inside dispatch callback" {

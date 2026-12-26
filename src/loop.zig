@@ -108,7 +108,7 @@ pub const Timer = struct {
         if (self.state != .heap) loop.unscheduled_reserved_count += 1;
     }
 
-    /// Schedules a one-shot callback at `deadline_ms` in the `Loop.nowMs()` time domain. On failure, any previous schedule stays intact.
+    /// Schedules a one-shot callback at `deadline_ms` in the `Loop.nowMs()` time domain. Thread-safe while the handle and `loop` remain alive (stop and join all timer-scheduling threads before `close` or `Loop.destroy`). On failure, any previous schedule stays intact.
     pub fn startAt(self: *Timer, deadline_ms: u64) Error!void {
         const loop = self.loop orelse return error.Closed;
         var should_wake = false;
@@ -183,7 +183,7 @@ pub const Timer = struct {
         return false;
     }
 
-    /// Cancels and detaches the timer from its loop.
+    /// Cancels and detaches the timer from its loop. Stop and join all threads calling methods on this timer before calling `close`.
     pub fn close(self: *Timer) void {
         const loop = self.loop orelse return;
         loop.events_mutex.lock();
@@ -267,6 +267,7 @@ pub const Loop = struct {
     next_timer_sequence: u64 = 0,
     unscheduled_reserved_count: usize = 0,
     dispatching_events: bool = false,
+    prev_driving_loop: ?*Loop = null,
     clock_ctx: ?*anyopaque = null,
     clock_fn: ?*const fn (?*anyopaque) u64 = null,
 
@@ -278,7 +279,9 @@ pub const Loop = struct {
 
     /// Detaches all remaining handles without invoking callbacks and frees the loop. Finish all driving, waiting, waking, and notifying threads before calling `destroy`; do not call from a callback.
     pub fn destroy(self: *Loop) void {
-        if (comptime use_tls_wake_skip) std.debug.assert(driving_loop != self);
+        if (comptime use_tls_wake_skip) {
+            if (std.debug.runtime_safety) std.debug.assert(driving_loop != self);
+        }
         if (std.debug.runtime_safety) std.debug.assert(self.run_state.load(.acquire) == .idle);
         self.events_mutex.lock();
         std.debug.assert(!self.dispatching_events);
@@ -344,16 +347,20 @@ pub const Loop = struct {
             if (driving_loop == self) return false;
         }
         if (self.run_state.cmpxchgStrong(.idle, .running, .seq_cst, .seq_cst) != null) return false;
-        if (comptime use_tls_wake_skip) driving_loop = self;
+        if (comptime use_tls_wake_skip) {
+            self.prev_driving_loop = driving_loop;
+            driving_loop = self;
+        }
         return true;
     }
 
-    /// Ends the drive session opened by `enterDrive`. Must be called on the same thread that entered the session.
+    /// Ends the drive session opened by `enterDrive`. Must be called on the same thread that entered the session, in LIFO (reverse) order if multiple loops are driven nested on one thread.
     pub fn leaveDrive(self: *Loop) void {
         if (std.debug.runtime_safety) std.debug.assert(self.run_state.load(.acquire) != .idle);
         if (comptime use_tls_wake_skip) {
-            std.debug.assert(driving_loop == self);
-            driving_loop = null;
+            if (std.debug.runtime_safety) std.debug.assert(driving_loop == self);
+            driving_loop = self.prev_driving_loop;
+            self.prev_driving_loop = null;
         }
         self.run_state.store(.idle, .seq_cst);
     }
@@ -382,6 +389,10 @@ pub const Loop = struct {
 
     /// Dispatches ready notifiers (before due timers) according to `options`. Call from a single driver thread only; reentrant calls return immediately so newly triggered work waits for a later turn.
     pub fn dispatch(self: *Loop, options: DispatchOptions) void {
+        self.dispatchInner(options, false);
+    }
+
+    fn dispatchInner(self: *Loop, options: DispatchOptions, guarantee_first: bool) void {
         if (self.dispatching_events) return;
         const tls_slot = if (comptime use_tls_wake_skip) &driving_loop else {};
         const prev_driving = if (comptime use_tls_wake_skip) tls_slot.* else null;
@@ -426,10 +437,28 @@ pub const Loop = struct {
             self.snapshotTimersLocked(turn_started);
         }
 
-        const allow_first = (if (remaining) |left| left != 0 else true) and (if (options.max_ms) |limit| limit != 0 else true);
+        const allow_first = blk: {
+            if (remaining) |left| if (left == 0) break :blk false;
+            if (!guarantee_first) {
+                if (options.max_ms) |limit| {
+                    if (limit == 0) break :blk false;
+                    if (self.clock_fn == null and sync.monotonicMs() -| turn_started >= limit) break :blk false;
+                }
+            }
+            break :blk true;
+        };
         if (!allow_first) {
             self.events_mutex.unlock();
             return;
+        }
+        if (!guarantee_first) {
+            if (options.max_ms) |limit| {
+                if (self.clock_fn != null) {
+                    self.events_mutex.unlock();
+                    if (self.nowMs() -| turn_started >= limit) return;
+                    self.events_mutex.lock();
+                }
+            }
         }
 
         var had_more = false;
@@ -489,7 +518,8 @@ pub const Loop = struct {
         defer self.leaveDrive();
         while (!self.isStopRequested()) {
             const seen = self.wakeGeneration();
-            self.dispatch(options.dispatch);
+            // Guarantee at least one callback per run() turn when budgets are non-zero so a slow/ticking clock cannot livelock.
+            self.dispatchInner(options.dispatch, true);
             if (self.isStopRequested()) break;
             const next = self.nextWake();
             if (next == .ready) {
@@ -668,9 +698,14 @@ pub const Loop = struct {
     // Out-of-line so Timer.startAt avoids a 12-register prologue on reserved/in-heap fast paths.
     noinline fn ensureTimerCapacitySlow(self: *Loop, wanted_len: usize) error{OutOfMemory}!void {
         if (self.timer_heap.capacity >= wanted_len) return;
+        const max_items = std.math.maxInt(usize) / (@sizeOf(u128) + @sizeOf(*Timer));
+        if (wanted_len > max_items) return error.OutOfMemory;
         var capacity = @max(@as(usize, 8), self.timer_heap.capacity);
-        while (capacity < wanted_len) capacity *= 2;
-        try self.timer_heap.ensureTotalCapacity(self.allocator, capacity);
+        while (capacity < wanted_len) {
+            capacity = std.math.mul(usize, capacity, 2) catch return error.OutOfMemory;
+        }
+        if (capacity > max_items) capacity = wanted_len;
+        try self.timer_heap.setCapacity(self.allocator, capacity);
     }
 
     fn removeTimerHeapLocked(self: *Loop, handle: *Timer) void {
